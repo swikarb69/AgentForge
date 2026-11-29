@@ -161,7 +161,10 @@ async def test_gemini_provider_requires_api_key(
     sample_plan: ImplementationPlan,
 ) -> None:
     """Verify Gemini provider raises error when api_key is missing."""
-    provider = GeminiCodeGenerationProvider(api_key=None)
+    with pytest.raises(ValueError, match="Gemini API key is not configured"):
+        GeminiCodeGenerationProvider(api_key=None)
+
+    provider = GeminiCodeGenerationProvider(api_key="temporary-key")
     # Ensure api_key is None even if .env has something
     provider._api_key = None
     request = GenerationRequest(

@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: SecretStr | None = None
     OPENAI_MODEL: str = "gpt-4o"
     GEMINI_API_KEY: SecretStr | None = None
-    GEMINI_MODEL: str = "gemini-1.5-pro"
+    GEMINI_MODEL: str = "gemini-2.5-flash"
     AI_TIMEOUT_SECONDS: int = 60
     AI_MAX_RETRIES: int = 3
     AI_TEMPERATURE: float = 0.2
@@ -184,11 +184,17 @@ class Settings(BaseSettings):
                     "in production."
                 )
             active_provider = self.effective_ai_provider
-            if active_provider == "gemini" and not self.GEMINI_API_KEY:
+            if active_provider == "gemini" and (
+                not self.GEMINI_API_KEY
+                or not self.GEMINI_API_KEY.get_secret_value().strip()
+            ):
                 errors.append(
                     "GEMINI_API_KEY must be configured when AI_PROVIDER is 'gemini'."
                 )
-            if active_provider == "openai" and not self.OPENAI_API_KEY:
+            if active_provider == "openai" and (
+                not self.OPENAI_API_KEY
+                or not self.OPENAI_API_KEY.get_secret_value().strip()
+            ):
                 errors.append(
                     "OPENAI_API_KEY must be configured when AI_PROVIDER is 'openai'."
                 )

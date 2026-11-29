@@ -9,6 +9,7 @@ from typing import Any
 
 import anyio
 import httpx
+from pydantic import SecretStr
 
 from backend.app.core.config import settings
 from backend.app.generation.models import (
@@ -392,34 +393,74 @@ def parse_llm_code_response(
 
 
 class GeminiCodeGenerationProvider(CodeGenerationProvider):
-    """Production provider integrating with Google Gemini REST API using header auth."""
+    """Production provider integrating with Gemini API via official google-genai SDK."""
 
     def __init__(
         self,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         model: str | None = None,
-        max_attempts: int = 3,
+        max_attempts: int | None = None,
         initial_delay: float = 1.0,
         backoff_factor: float = 2.0,
         max_delay: float = 8.0,
+        timeout_seconds: float | None = None,
+        client: Any = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         super().__init__()
-        self._api_key = api_key or (
-            settings.GEMINI_API_KEY.get_secret_value()
-            if settings.GEMINI_API_KEY
-            else None
+        raw_key: str | None = None
+        if isinstance(api_key, SecretStr):
+            raw_key = api_key.get_secret_value()
+        elif isinstance(api_key, str):
+            raw_key = api_key
+        elif settings.GEMINI_API_KEY is not None:
+            raw_key = settings.GEMINI_API_KEY.get_secret_value()
+
+        if raw_key is not None:
+            raw_key = raw_key.strip()
+
+        if not raw_key:
+            raise ValueError(
+                "Gemini API key is not configured. Set GEMINI_API_KEY in environment."
+            )
+
+        self._api_key = raw_key
+        self.model = model or settings.GEMINI_MODEL
+        self._max_attempts = (
+            max_attempts if max_attempts is not None else settings.AI_MAX_RETRIES
         )
-        self._model = model or settings.GEMINI_MODEL
-        self._max_attempts = max_attempts
         self._initial_delay = initial_delay
         self._backoff_factor = backoff_factor
         self._max_delay = max_delay
-        self._http_client = http_client
+        self._timeout_seconds = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else float(settings.AI_TIMEOUT_SECONDS)
+        )
+
+        if client is not None:
+            self._client = client
+        else:
+            from google.genai import Client, types
+
+            http_opts = types.HttpOptions(
+                timeout=int(self._timeout_seconds) if self._timeout_seconds else None,
+                httpx_async_client=http_client,
+            )
+            self._client = Client(
+                api_key=self._api_key,
+                http_options=http_opts,
+            )
 
     @property
     def provider_type(self) -> str:
         return "gemini"
+
+    def _redact(self, text: str) -> str:
+        """Mask API key from strings to prevent secret leakage in logs or exceptions."""
+        if self._api_key and self._api_key in text:
+            return text.replace(self._api_key, "[REDACTED]")
+        return text
 
     async def generate(
         self,
@@ -427,66 +468,109 @@ class GeminiCodeGenerationProvider(CodeGenerationProvider):
         context_payload: dict[str, Any],
     ) -> list[GeneratedFileChange]:
         """Invoke Gemini API to generate structured code changes."""
+        from google.genai import types
+        from google.genai.errors import APIError, ServerError
+
         if not self._api_key:
             raise ValueError(
                 "Gemini API key is not configured. Set GEMINI_API_KEY in environment."
             )
 
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self._model}:generateContent"
-        )
-        headers = {
-            "x-goog-api-key": self._api_key,
-            "Content-Type": "application/json",
-        }
         prompt = context_payload.get("prompt", "")
+        timeout = (
+            float(request.timeout_seconds)
+            if request.timeout_seconds
+            else self._timeout_seconds
+        )
 
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.2,
-                "responseMimeType": "application/json",
-            },
-        }
+        config = types.GenerateContentConfig(
+            temperature=settings.AI_TEMPERATURE,
+            response_mime_type="application/json",
+        )
 
-        async def _execute_with_client(client: httpx.AsyncClient) -> httpx.Response:
-            last_err: Exception | None = None
-            for attempt in range(1, self._max_attempts + 1):
-                try:
-                    response = await client.post(url, headers=headers, json=payload)
-                    if response.status_code == 200:
-                        return response
-
-                    if response.status_code in (429, 500, 502, 503, 504):
-                        last_err = RuntimeError(
-                            f"Gemini API error (HTTP {response.status_code}): "
-                            f"{response.text}"
-                        )
-                        if attempt < self._max_attempts:
-                            delay = min(
-                                self._initial_delay
-                                * (self._backoff_factor ** (attempt - 1)),
-                                self._max_delay,
-                            )
-                            logger.warning(
-                                "Gemini API rate limit or server error (HTTP %d). "
-                                "Retrying %d/%d after %.2fs.",
-                                response.status_code,
-                                attempt,
-                                self._max_attempts,
-                                delay,
-                            )
-                            await anyio.sleep(delay)
-                            continue
-                        raise last_err
-
-                    raise RuntimeError(
-                        f"Gemini API error (HTTP {response.status_code}): "
-                        f"{response.text}"
+        last_err: Exception | None = None
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                with anyio.fail_after(timeout):
+                    response = await self._client.aio.models.generate_content(
+                        model=self.model,
+                        contents=prompt,
+                        config=config,
                     )
-                except (httpx.NetworkError, httpx.TimeoutException) as exc:
-                    last_err = exc
+
+                if hasattr(response, "usage_metadata") and response.usage_metadata:
+                    self.last_usage = {
+                        "prompt_tokens": getattr(
+                            response.usage_metadata, "prompt_token_count", 0
+                        )
+                        or 0,
+                        "completion_tokens": getattr(
+                            response.usage_metadata, "candidates_token_count", 0
+                        )
+                        or 0,
+                        "total_tokens": getattr(
+                            response.usage_metadata, "total_token_count", 0
+                        )
+                        or 0,
+                    }
+
+                candidates = getattr(response, "candidates", None)
+                if not candidates:
+                    return []
+
+                raw_text = getattr(response, "text", None) or ""
+                return parse_llm_code_response(
+                    raw_text=raw_text,
+                    provider_name="gemini",
+                    request=request,
+                    usage=self.last_usage,
+                )
+
+            except TimeoutError as exc:
+                last_err = exc
+                safe_msg = self._redact(
+                    f"Gemini API request timed out after {timeout:.1f}s."
+                )
+                if attempt < self._max_attempts:
+                    delay = min(
+                        self._initial_delay * (self._backoff_factor ** (attempt - 1)),
+                        self._max_delay,
+                    )
+                    logger.warning(
+                        "Gemini API timeout. Retrying %d/%d after %.2fs.",
+                        attempt,
+                        self._max_attempts,
+                        delay,
+                    )
+                    await anyio.sleep(delay)
+                    continue
+                raise TimeoutError(safe_msg) from exc
+
+            except APIError as exc:
+                last_err = exc
+                code = getattr(exc, "code", None)
+                raw_err_msg = str(getattr(exc, "message", None) or exc)
+                safe_err_msg = self._redact(raw_err_msg)
+
+                # Authentication failures: DO NOT RETRY
+                if code in (401, 403):
+                    logger.error(
+                        "Gemini API authentication failed (HTTP %s): %s",
+                        code,
+                        safe_err_msg,
+                    )
+                    raise RuntimeError(
+                        f"Gemini API authentication failed (HTTP {code}): "
+                        f"{safe_err_msg}"
+                    ) from exc
+
+                # Rate limiting (429) or Server errors (5xx): RETRY
+                is_retryable = (
+                    code == 429
+                    or code in (500, 502, 503, 504)
+                    or isinstance(exc, ServerError)
+                )
+                if is_retryable:
                     if attempt < self._max_attempts:
                         delay = min(
                             self._initial_delay
@@ -494,51 +578,67 @@ class GeminiCodeGenerationProvider(CodeGenerationProvider):
                             self._max_delay,
                         )
                         logger.warning(
-                            "Gemini API network error: %s. Retrying %d/%d after %.2fs.",
-                            exc,
+                            "Gemini API error (HTTP %s). Retrying %d/%d after %.2fs.",
+                            code,
                             attempt,
                             self._max_attempts,
                             delay,
                         )
                         await anyio.sleep(delay)
                         continue
-                    raise
+                    raise RuntimeError(
+                        f"Gemini API error (HTTP {code}): {safe_err_msg}"
+                    ) from exc
 
-            if last_err is not None:
-                raise last_err
-            raise RuntimeError("Gemini API call failed with unknown error.")
+                # Non-retryable client error (e.g. 400 Bad Request, 404 Model Not Found)
+                logger.error(
+                    "Gemini API client error (HTTP %s): %s", code, safe_err_msg
+                )
+                raise RuntimeError(
+                    f"Gemini API error (HTTP {code}): {safe_err_msg}"
+                ) from exc
 
-        if self._http_client is not None:
-            resp = await _execute_with_client(self._http_client)
-        else:
-            async with httpx.AsyncClient(
-                timeout=float(request.timeout_seconds)
-            ) as client:
-                resp = await _execute_with_client(client)
+            except (httpx.NetworkError, httpx.TimeoutException) as exc:
+                last_err = exc
+                safe_err_msg = self._redact(f"{type(exc).__name__}: {exc}")
+                if attempt < self._max_attempts:
+                    delay = min(
+                        self._initial_delay * (self._backoff_factor ** (attempt - 1)),
+                        self._max_delay,
+                    )
+                    logger.warning(
+                        "Gemini API network error. Retrying %d/%d after %.2fs.",
+                        attempt,
+                        self._max_attempts,
+                        delay,
+                    )
+                    await anyio.sleep(delay)
+                    continue
+                raise RuntimeError(f"Gemini API network error: {safe_err_msg}") from exc
 
-        data = resp.json()
+            except Exception as exc:
+                last_err = exc
+                safe_err_msg = self._redact(f"{type(exc).__name__}: {exc}")
+                if attempt < self._max_attempts:
+                    delay = min(
+                        self._initial_delay * (self._backoff_factor ** (attempt - 1)),
+                        self._max_delay,
+                    )
+                    logger.warning(
+                        "Gemini API unexpected error. Retrying %d/%d after %.2fs.",
+                        attempt,
+                        self._max_attempts,
+                        delay,
+                    )
+                    await anyio.sleep(delay)
+                    continue
+                raise RuntimeError(f"Gemini API call failed: {safe_err_msg}") from exc
 
-        if usage_meta := data.get("usageMetadata"):
-            self.last_usage = {
-                "prompt_tokens": usage_meta.get("promptTokenCount", 0),
-                "completion_tokens": usage_meta.get("candidatesTokenCount", 0),
-                "total_tokens": usage_meta.get("totalTokenCount", 0),
-            }
-
-        candidates = data.get("candidates", [])
-        if not candidates:
-            return []
-
-        raw_text = (
-            candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-        )
-
-        return parse_llm_code_response(
-            raw_text=raw_text,
-            provider_name="gemini",
-            request=request,
-            usage=self.last_usage,
-        )
+        if last_err is not None:
+            raise RuntimeError(
+                self._redact(f"Gemini API call failed after retries: {last_err}")
+            ) from last_err
+        raise RuntimeError("Gemini API call failed with unknown error.")
 
 
 class OpenAICodeGenerationProvider(CodeGenerationProvider):

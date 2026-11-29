@@ -121,7 +121,26 @@ class PatchValidator:
                     f"maximum output limit ({self.max_output_bytes} bytes)"
                 )
 
-            # 5. Python Syntax Validation
+            # 5. Credential Leakage Prevention
+            for secret_attr in (
+                "GEMINI_API_KEY",
+                "OPENAI_API_KEY",
+                "GITHUB_TOKEN",
+                "API_KEY",
+                "EXECUTION_BROKER_AUTH_TOKEN",
+            ):
+                secret_obj = getattr(settings, secret_attr, None)
+                if secret_obj and hasattr(secret_obj, "get_secret_value"):
+                    secret_val = secret_obj.get_secret_value().strip()
+                    if secret_val and secret_val in change.content:
+                        msg = (
+                            f"Proposed change for '{norm_path}' contains configured "
+                            f"{secret_attr} credential leak"
+                        )
+                        path_safety_findings.append(msg)
+                        errors.append(msg)
+
+            # 6. Python Syntax Validation
             if norm_path.endswith(".py"):
                 try:
                     ast.parse(change.content, filename=norm_path)

@@ -96,6 +96,7 @@ services:
       - WORKSPACE_ROOT=/app/agentforge-workspaces
       - AI_PROVIDER=${AI_PROVIDER:-mock}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - GITHUB_TOKEN=${GITHUB_TOKEN:-}
     volumes:

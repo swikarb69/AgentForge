@@ -587,3 +587,620 @@ def test_code_generator_and_repair_engine_wiring() -> None:
     finally:
         settings.AI_PROVIDER = orig_ai
         settings.GENERATION_PROVIDER = orig_gen
+
+
+@pytest.mark.anyio
+async def test_mock_provider_works_without_credentials(
+    sample_plan: ImplementationPlan, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify mock provider operates cleanly without any AI credentials configured."""
+    from backend.app.core.config import settings
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", None)
+    monkeypatch.setattr(settings, "AI_PROVIDER", "mock")
+    monkeypatch.setattr(settings, "GENERATION_PROVIDER", "mock")
+
+    provider = MockCodeGenerationProvider()
+    assert provider.provider_type == "mock"
+
+    request = GenerationRequest(
+        generation_id="GEN-MOCK-CRED-01",
+        plan=sample_plan,
+        repository_path="/workspace/test",
+        permitted_files=["app/auth.py"],
+    )
+    changes = await provider.generate(
+        request, {"prompt": "Implement token validation."}
+    )
+    assert len(changes) >= 1
+    assert any(c.path == "app/auth.py" for c in changes)
+
+    # Verify factory and helper resolution without credentials
+    factory_prov = ProviderFactory.create("mock")
+    assert isinstance(factory_prov, MockCodeGenerationProvider)
+    get_prov = get_provider("mock")
+    assert isinstance(get_prov, MockCodeGenerationProvider)
+
+
+def test_gemini_provider_refuses_to_initialize_without_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Gemini provider fails fast if no API key is provided or configured."""
+    from backend.app.core.config import settings
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
+
+    # 1. Explicitly None
+    with pytest.raises(ValueError, match="Gemini API key is not configured"):
+        GeminiCodeGenerationProvider(api_key=None)
+
+    # 2. Empty string
+    with pytest.raises(ValueError, match="Gemini API key is not configured"):
+        GeminiCodeGenerationProvider(api_key="")
+
+    # 3. Whitespace string
+    with pytest.raises(ValueError, match="Gemini API key is not configured"):
+        GeminiCodeGenerationProvider(api_key="   \t\n")
+
+    # 4. Via ProviderFactory without key
+    with pytest.raises(ValueError, match="Gemini API key is not configured"):
+        ProviderFactory.create("gemini")
+
+
+def test_gemini_provider_initializes_with_mocked_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Gemini provider accepts str, SecretStr, or settings.GEMINI_API_KEY."""
+    from pydantic import SecretStr
+
+    from backend.app.core.config import settings
+
+    # 1. Plain string
+    p1 = GeminiCodeGenerationProvider(api_key="mocked-plain-key-12345")
+    assert p1.provider_type == "gemini"
+    assert p1._api_key == "mocked-plain-key-12345"
+    assert p1.model == settings.GEMINI_MODEL
+
+    # 2. SecretStr
+    p2 = GeminiCodeGenerationProvider(api_key=SecretStr("mocked-secret-str-67890"))
+    assert p2._api_key == "mocked-secret-str-67890"
+
+    # 3. Via settings.GEMINI_API_KEY
+    monkeypatch.setattr(
+        settings, "GEMINI_API_KEY", SecretStr("settings-mocked-key-abcde")
+    )
+    p3 = GeminiCodeGenerationProvider()
+    assert p3._api_key == "settings-mocked-key-abcde"
+
+
+@pytest.mark.anyio
+async def test_gemini_successful_response_handling(
+    sample_plan: ImplementationPlan,
+) -> None:
+    """Verify Gemini provider processes SDK response and tracks token usage."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = json.dumps(
+        {
+            "changes": [
+                {
+                    "path": "app/auth.py",
+                    "change_type": "modify",
+                    "content": "def verify_token(): return True\n",
+                    "task_ids": ["TASK-001"],
+                    "requirement_ids": ["REQ-1"],
+                }
+            ]
+        }
+    )
+    mock_response.candidates = [MagicMock()]
+    mock_response.usage_metadata = MagicMock(
+        prompt_token_count=150,
+        candidates_token_count=60,
+        total_token_count=210,
+    )
+    mock_client.aio.models.generate_content = AsyncMock(return_value=mock_response)
+
+    provider = GeminiCodeGenerationProvider(
+        api_key="mocked-gemini-key",
+        client=mock_client,
+    )
+    request = GenerationRequest(
+        generation_id="GEN-SUCCESS-01",
+        plan=sample_plan,
+        repository_path="/workspace/test",
+        permitted_files=["app/auth.py"],
+    )
+
+    changes = await provider.generate(request, {"prompt": "Generate token auth."})
+    assert len(changes) == 1
+    assert changes[0].path == "app/auth.py"
+    assert changes[0].change_type == ChangeType.MODIFY
+    assert "def verify_token(): return True" in changes[0].content
+    assert provider.last_usage == {
+        "prompt_tokens": 150,
+        "completion_tokens": 60,
+        "total_tokens": 210,
+    }
+
+
+@pytest.mark.anyio
+async def test_gemini_auth_error_no_retry(
+    sample_plan: ImplementationPlan,
+) -> None:
+    """Verify HTTP 401/403 authentication failures fail immediately without retrying."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from google.genai.errors import ClientError
+
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content = AsyncMock(
+        side_effect=ClientError(
+            code=401,
+            response_json={"error": {"code": 401, "message": "API key invalid"}},
+        )
+    )
+
+    provider = GeminiCodeGenerationProvider(
+        api_key="bad-api-key",
+        max_attempts=3,
+        initial_delay=0.001,
+        client=mock_client,
+    )
+    request = GenerationRequest(
+        generation_id="GEN-AUTH-FAIL-01",
+        plan=sample_plan,
+        repository_path="/workspace/test",
+        permitted_files=["app/auth.py"],
+    )
+
+    with pytest.raises(
+        RuntimeError, match="Gemini API authentication failed \\(HTTP 401\\)"
+    ):
+        await provider.generate(request, {"prompt": "Fix token."})
+
+    # CRITICAL: Exactly 1 call made, no retries on auth failure
+    assert mock_client.aio.models.generate_content.call_count == 1
+
+
+@pytest.mark.anyio
+async def test_gemini_rate_limit_handling(
+    sample_plan: ImplementationPlan,
+) -> None:
+    """Verify HTTP 429 rate limit errors trigger backoff retry and succeed on retry."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from google.genai.errors import ClientError
+
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = json.dumps(
+        {
+            "changes": [
+                {
+                    "path": "app/auth.py",
+                    "change_type": "modify",
+                    "content": "# Patched after rate limit\n",
+                }
+            ]
+        }
+    )
+    mock_response.candidates = [MagicMock()]
+    mock_response.usage_metadata = MagicMock(
+        prompt_token_count=100, candidates_token_count=40, total_token_count=140
+    )
+
+    # First call fails with 429, second call succeeds
+    mock_client.aio.models.generate_content = AsyncMock(
+        side_effect=[
+            ClientError(
+                code=429,
+                response_json={"error": {"code": 429, "message": "Quota exceeded"}},
+            ),
+            mock_response,
+        ]
+    )
+
+    provider = GeminiCodeGenerationProvider(
+        api_key="mocked-gemini-key",
+        max_attempts=3,
+        initial_delay=0.001,
+        backoff_factor=1.5,
+        client=mock_client,
+    )
+    request = GenerationRequest(
+        generation_id="GEN-429-01",
+        plan=sample_plan,
+        repository_path="/workspace/test",
+        permitted_files=["app/auth.py"],
+    )
+
+    changes = await provider.generate(request, {"prompt": "Patch token auth."})
+    assert mock_client.aio.models.generate_content.call_count == 2
+    assert len(changes) == 1
+    assert "Patched after rate limit" in changes[0].content
+
+
+@pytest.mark.anyio
+async def test_gemini_timeout_handling_and_bounded_retries(
+    sample_plan: ImplementationPlan,
+) -> None:
+    """Verify network timeouts are retried up to max_attempts and bounded safely."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content = AsyncMock(
+        side_effect=httpx.ReadTimeout("Read timed out after 30s")
+    )
+
+    provider = GeminiCodeGenerationProvider(
+        api_key="mocked-gemini-key",
+        max_attempts=3,
+        initial_delay=0.001,
+        client=mock_client,
+    )
+    request = GenerationRequest(
+        generation_id="GEN-TIMEOUT-01",
+        plan=sample_plan,
+        repository_path="/workspace/test",
+        permitted_files=["app/auth.py"],
+    )
+
+    with pytest.raises(RuntimeError, match="Gemini API network error: ReadTimeout"):
+        await provider.generate(request, {"prompt": "Patch auth."})
+
+    assert mock_client.aio.models.generate_content.call_count == 3
+
+
+@pytest.mark.anyio
+async def test_gemini_retry_limits(
+    sample_plan: ImplementationPlan,
+) -> None:
+    """Verify transient 5xx errors stop retrying after max_attempts."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from google.genai.errors import ServerError
+
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content = AsyncMock(
+        side_effect=ServerError(
+            code=503,
+            response_json={"error": {"code": 503, "message": "Service Unavailable"}},
+        )
+    )
+
+    provider = GeminiCodeGenerationProvider(
+        api_key="mocked-gemini-key",
+        max_attempts=4,
+        initial_delay=0.001,
+        client=mock_client,
+    )
+    request = GenerationRequest(
+        generation_id="GEN-RETRY-LIMIT-01",
+        plan=sample_plan,
+        repository_path="/workspace/test",
+        permitted_files=["app/auth.py"],
+    )
+
+    with pytest.raises(RuntimeError, match="Gemini API error \\(HTTP 503\\)"):
+        await provider.generate(request, {"prompt": "Patch auth."})
+
+    assert mock_client.aio.models.generate_content.call_count == 4
+
+
+@pytest.mark.anyio
+async def test_gemini_no_silent_fallback_to_mock(
+    sample_plan: ImplementationPlan,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify failing Gemini provider NEVER silently falls back to mock results."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from google.genai.errors import ClientError
+    from pydantic import SecretStr
+
+    from backend.app.core.config import settings
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    auth_file = repo_dir / "app" / "auth.py"
+    auth_file.parent.mkdir(parents=True)
+    auth_file.write_text("def verify(): return False\n")
+
+    monkeypatch.setattr(settings, "AI_PROVIDER", "gemini")
+    monkeypatch.setattr(settings, "GENERATION_PROVIDER", "mock")
+    monkeypatch.setattr(
+        settings, "GEMINI_API_KEY", SecretStr("test-failing-gemini-key")
+    )
+
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content = AsyncMock(
+        side_effect=ClientError(
+            code=401,
+            response_json={"error": {"code": 401, "message": "Unauthorized"}},
+        )
+    )
+
+    service = GenerationService()
+    service.generator.provider = GeminiCodeGenerationProvider(
+        api_key="test-failing-gemini-key",
+        client=mock_client,
+    )
+
+    payload = CreateGenerationRequest(
+        repository_path=str(repo_dir),
+        plan=sample_plan,
+    )
+
+    result = await service.generate_code(payload)
+    assert result.status.value == "failed"
+    assert result.errors is not None and len(result.errors) > 0
+    assert any("Gemini API authentication failed" in err for err in result.errors)
+    assert len(result.changes) == 0
+
+
+@pytest.mark.anyio
+async def test_gemini_api_key_redaction(
+    sample_plan: ImplementationPlan,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify raw API keys are never exposed in exceptions, tracebacks, or prompts."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from pydantic import SecretStr
+
+    from backend.app.core.config import settings
+    from backend.app.generation.prompts import build_generation_prompt
+
+    dummy_secret = "super-secret-gemini-token-xyz-12345"  # noqa: S105
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content = AsyncMock(
+        side_effect=Exception(f"Failed with key {dummy_secret} in connection uri")
+    )
+
+    provider = GeminiCodeGenerationProvider(
+        api_key=dummy_secret,
+        max_attempts=1,
+        client=mock_client,
+    )
+    request = GenerationRequest(
+        generation_id="GEN-REDACT-01",
+        plan=sample_plan,
+        repository_path="/workspace/test",
+        permitted_files=["app/auth.py"],
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await provider.generate(request, {"prompt": "Generate code."})
+
+    # The raw secret MUST be redacted from the exception message
+    err_msg = str(exc_info.value)
+    assert dummy_secret not in err_msg
+    assert "[REDACTED]" in err_msg
+
+    # Verify secret is also redacted from generation prompt construction
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", SecretStr(dummy_secret))
+    from backend.app.generation.models import FileContext, SourceContext
+
+    ctx = SourceContext(
+        repository_path="/workspace/test",
+        target_files={
+            "app/auth.py": FileContext(
+                path="app/auth.py",
+                change_type=ChangeType.MODIFY,
+                original_content=f"// Context leaking {dummy_secret}",
+            )
+        },
+        reference_files={},
+    )
+    built_prompt = build_generation_prompt(sample_plan, ctx)
+    assert dummy_secret not in built_prompt
+    assert "[REDACTED_SECRET]" in built_prompt
+
+
+def test_no_gemini_key_passed_to_broker() -> None:
+    """Verify broker gatekeeper and policy reject requests containing GEMINI_API_KEY."""
+    from unittest.mock import MagicMock
+
+    from backend.app.execution.broker import (
+        ExecutionBrokerRequest,
+        SandboxExecutionBroker,
+    )
+    from backend.app.execution.exceptions import ContainerSecurityError
+    from backend.app.execution.gatekeeper import SandboxContainerPayloadValidator
+
+    # 1. SandboxExecutionBroker server policy rejects request containing GEMINI_API_KEY
+    req = ExecutionBrokerRequest(
+        command=["python3", "-c", "print(1)"],
+        environment={"GEMINI_API_KEY": "leaked-secret-gemini-key"},
+    )
+    broker = SandboxExecutionBroker(docker_client=MagicMock())
+    with pytest.raises(
+        ContainerSecurityError,
+        match="Environment variable 'GEMINI_API_KEY' is prohibited by broker",
+    ):
+        broker._validate_and_constrain_policy(req)
+
+    # 2. Gatekeeper payload validator rejects container create containing GEMINI_API_KEY
+    with pytest.raises(
+        ContainerSecurityError,
+        match="Environment variable 'GEMINI_API_KEY' is prohibited",
+    ):
+        SandboxContainerPayloadValidator.validate_docker_api_payload(
+            {
+                "Image": "agentforge-sandbox:latest",
+                "User": "1000:1000",
+                "Env": ["GEMINI_API_KEY=leaked-secret-gemini-key"],
+                "HostConfig": {
+                    "Privileged": False,
+                    "ReadonlyRootfs": True,
+                },
+            }
+        )
+
+
+def test_no_gemini_key_passed_to_sandbox(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify policy strips GEMINI_API_KEY and patch validator rejects leaked keys."""
+    from pydantic import SecretStr
+
+    from backend.app.core.config import settings
+    from backend.app.execution.models import ExecutionPolicy
+    from backend.app.execution.policy import ExecutionPolicyEnforcer
+    from backend.app.generation.models import GeneratedFileChange, SourceContext
+    from backend.app.generation.validator import PatchValidator
+    from backend.app.planning.models import ImplementationPlan
+
+    # 1. ExecutionPolicyEnforcer sanitizes GEMINI_API_KEY out of container environment
+    raw_env = {
+        "GEMINI_API_KEY": "forbidden-secret-in-env",
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "PYTHONPATH": "/workspace",
+    }
+    sanitized = ExecutionPolicyEnforcer.sanitize_environment(
+        raw_env, policy=ExecutionPolicy()
+    )
+    assert "GEMINI_API_KEY" not in sanitized
+    assert "PATH" in sanitized
+
+    # 2. PatchValidator rejects proposed changes containing GEMINI_API_KEY
+    test_key = "gemini-api-key-leak-check-99999"  # noqa: S105
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", SecretStr(test_key))
+
+    validator = PatchValidator()
+    plan = ImplementationPlan(
+        id="PLAN-LEAK-01",
+        objective="Security test",
+        summary="Test leak rejection",
+        files_to_modify=[],
+        files_to_create=[],
+        tasks=[],
+    )
+    ctx = SourceContext(
+        repository_path=str(tmp_path),
+        target_files={},
+        reference_files={},
+    )
+    leaked_change = GeneratedFileChange(
+        path="app/config.py",
+        change_type=ChangeType.CREATE,
+        content=f'GEMINI_KEY = "{test_key}"\n',
+    )
+    validation = validator.validate([leaked_change], plan, ctx)
+    assert not validation.valid
+    assert any("GEMINI_API_KEY credential leak" in err for err in validation.errors)
+
+
+def test_gemini_model_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify configurable model selection and propagation to generate_content."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from backend.app.core.config import settings
+
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
+
+    # Default model
+    p_default = GeminiCodeGenerationProvider(api_key="mocked-key")
+    assert p_default.model == "gemini-2.5-flash"
+
+    # Custom model via constructor
+    p_custom = GeminiCodeGenerationProvider(
+        api_key="mocked-key",
+        model="gemini-2.5-pro",
+    )
+    assert p_custom.model == "gemini-2.5-pro"
+
+    # Verify model is passed to generate_content call
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = '{"changes": []}'
+    mock_response.candidates = []
+    mock_client.aio.models.generate_content = AsyncMock(return_value=mock_response)
+    p_custom._client = mock_client
+
+    import anyio
+
+    async def _run() -> None:
+        from backend.app.generation.models import GenerationRequest
+        from backend.app.planning.models import ImplementationPlan
+
+        plan = ImplementationPlan(
+            id="P-1",
+            objective="O",
+            summary="S",
+            files_to_modify=[],
+            files_to_create=[],
+            tasks=[],
+        )
+        req = GenerationRequest(
+            generation_id="G-1",
+            plan=plan,
+            repository_path="/workspace/test",
+            permitted_files=[],
+        )
+        await p_custom.generate(req, {"prompt": "Test model call."})
+
+    anyio.run(_run)
+
+    mock_client.aio.models.generate_content.assert_called_once()
+    kwargs = mock_client.aio.models.generate_content.call_args.kwargs
+    assert kwargs.get("model") == "gemini-2.5-pro"
+
+
+def test_existing_workflows_select_intended_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify workflows and ProviderFactory respect provider selection."""
+    from pydantic import SecretStr
+
+    from backend.app.core.config import settings
+    from backend.app.debugging.repair_engine import RepairProposalEngine
+    from backend.app.generation.generator import CodeGenerator
+
+    orig_ai = settings.AI_PROVIDER
+    orig_gen = settings.GENERATION_PROVIDER
+    orig_key = settings.GEMINI_API_KEY
+    orig_oai_key = settings.OPENAI_API_KEY
+
+    try:
+        # 1. Default mock provider
+        settings.AI_PROVIDER = "mock"
+        settings.GENERATION_PROVIDER = "mock"
+        gen_mock = CodeGenerator()
+        assert isinstance(gen_mock.provider, MockCodeGenerationProvider)
+        repair_mock = RepairProposalEngine()
+        assert isinstance(repair_mock.provider, MockCodeGenerationProvider)
+
+        # 2. Gemini provider selection
+        settings.AI_PROVIDER = "gemini"
+        settings.GENERATION_PROVIDER = "mock"
+        settings.GEMINI_API_KEY = SecretStr("mocked-gemini-key")
+        gen_gemini = CodeGenerator()
+        assert isinstance(gen_gemini.provider, GeminiCodeGenerationProvider)
+        repair_gemini = RepairProposalEngine()
+        assert isinstance(repair_gemini.provider, GeminiCodeGenerationProvider)
+
+        # 3. OpenAI provider selection
+        settings.AI_PROVIDER = "openai"
+        settings.GENERATION_PROVIDER = "mock"
+        settings.OPENAI_API_KEY = SecretStr("sk-mocked-openai-key")
+        gen_openai = CodeGenerator()
+        assert isinstance(gen_openai.provider, OpenAICodeGenerationProvider)
+        repair_openai = RepairProposalEngine()
+        assert isinstance(repair_openai.provider, OpenAICodeGenerationProvider)
+
+        # 4. GENERATION_PROVIDER override takes precedence over AI_PROVIDER
+        settings.AI_PROVIDER = "mock"
+        settings.GENERATION_PROVIDER = "gemini"
+        gen_override = CodeGenerator()
+        assert isinstance(gen_override.provider, GeminiCodeGenerationProvider)
+    finally:
+        settings.AI_PROVIDER = orig_ai
+        settings.GENERATION_PROVIDER = orig_gen
+        settings.GEMINI_API_KEY = orig_key
+        settings.OPENAI_API_KEY = orig_oai_key

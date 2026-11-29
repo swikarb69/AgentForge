@@ -1,5 +1,6 @@
 """Versioned prompt templates and builder for code generation."""
 
+from backend.app.core.config import settings
 from backend.app.generation.models import SourceContext
 from backend.app.planning.models import ImplementationPlan
 
@@ -103,4 +104,20 @@ def build_generation_prompt(
         f"{context_text}\n\n"
         "=== END OF CONTEXT ==="
     )
+
+    # Secret isolation defense-in-depth:
+    # Ensure no configured credentials leak into prompt
+    for secret_attr in (
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "GITHUB_TOKEN",
+        "API_KEY",
+        "EXECUTION_BROKER_AUTH_TOKEN",
+    ):
+        secret_obj = getattr(settings, secret_attr, None)
+        if secret_obj and hasattr(secret_obj, "get_secret_value"):
+            secret_val = secret_obj.get_secret_value().strip()
+            if secret_val and secret_val in prompt:
+                prompt = prompt.replace(secret_val, "[REDACTED_SECRET]")
+
     return prompt
