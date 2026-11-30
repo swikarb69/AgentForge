@@ -11,6 +11,7 @@ from backend.app.approval.exceptions import (
     IdentityVerificationError,
 )
 from backend.app.approval.models import ApprovalRole
+from backend.app.core.config import settings
 
 
 class RepositoryPermission(StrEnum):
@@ -146,6 +147,10 @@ class LocalTestIdentityProvider(IdentityProvider):
     """
 
     def __init__(self, populate_defaults: bool = True) -> None:
+        if settings.is_production:
+            raise IdentityVerificationError(
+                "LocalTestIdentityProvider is forbidden in production environments."
+            )
         self._users: dict[str, UserIdentity] = {}
         self._tokens: dict[str, str] = {}
         if populate_defaults:
@@ -245,6 +250,10 @@ class LocalTestIdentityProvider(IdentityProvider):
 
     async def authenticate(self, credentials_or_token: str) -> UserIdentity:
         """Validate a mock token or user ID and return identity."""
+        if settings.is_production:
+            raise IdentityVerificationError(
+                "LocalTestIdentityProvider is forbidden in production environments."
+            )
         cleaned = credentials_or_token.strip()
         if not cleaned:
             raise IdentityVerificationError("Empty token or credentials supplied")

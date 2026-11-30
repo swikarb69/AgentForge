@@ -1,7 +1,9 @@
 """Unit tests for approval identity abstraction and authorization engine."""
 
 import pytest
+from pydantic import ValidationError
 
+from backend.app.api.routes.approval import CreateApprovalRequestPayload
 from backend.app.approval.authorization import AuthorizationEngine
 from backend.app.approval.exceptions import (
     ApprovalPolicyViolationError,
@@ -28,6 +30,8 @@ from backend.app.approval.models import (
     ArtifactBinding,
     DecisionOutcome,
 )
+from backend.app.approval.service import ApprovalService
+from backend.app.core.config import settings
 
 VALID_HASH_A = "a" * 64
 VALID_HASH_B = "b" * 64
@@ -432,3 +436,86 @@ def test_authorization_check_can_release() -> None:
     )
     with pytest.raises(RepositoryPermissionError, match="lacks release permission"):
         engine.enforce_can_release(ops_no_repo, approved_req)
+
+
+@pytest.mark.anyio
+async def test_production_identity_provider_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify that in production environments, unconfigured auth fails closed."""
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    assert settings.is_production is True
+
+    # 1. LocalTestIdentityProvider cannot be instantiated in production
+    with pytest.raises(IdentityVerificationError, match="forbidden in production"):
+        LocalTestIdentityProvider(populate_defaults=True)
+
+    # 2. ApprovalService default identity_provider is ProductionIdentityProvider
+    service = ApprovalService()
+    assert isinstance(service.identity_provider, ProductionIdentityProvider)
+
+    # 3. Authentication attempts in production fail closed
+    with pytest.raises(
+        IdentityVerificationError,
+        match="Production identity provider is explicitly unconfigured",
+    ):
+        await service.authenticate_actor("mock_token_admin")
+
+
+@pytest.mark.anyio
+async def test_test_mode_explicit_and_default_identity_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify test mode uses LocalTestIdentityProvider and explicit injection."""
+    monkeypatch.setattr(settings, "ENVIRONMENT", "test")
+    assert settings.is_production is False
+
+    # Default provider in test mode
+    service = ApprovalService()
+    assert isinstance(service.identity_provider, LocalTestIdentityProvider)
+    identity = await service.authenticate_actor("mock_token_admin")
+    assert identity.actor_id == "admin_user"
+
+    # Explicit provider injection
+    custom_provider = LocalTestIdentityProvider(populate_defaults=False)
+    custom_user = UserIdentity(
+        actor_id="custom_01",
+        username="custom_user",
+        display_name="Custom User",
+        roles=[ApprovalRole.APPROVER],
+    )
+    custom_provider.register_user(
+        custom_user,
+        token="custom_secret_token",  # noqa: S106
+    )
+    service_custom = ApprovalService(identity_provider=custom_provider)
+    assert service_custom.identity_provider is custom_provider
+    authed = await service_custom.authenticate_actor("custom_secret_token")
+    assert authed.actor_id == "custom_01"
+
+
+def test_create_approval_request_payload_requires_actor_token() -> None:
+    """Verify that CreateApprovalRequestPayload does not provide default mock tokens."""
+    binding = ArtifactBinding(
+        patch_hash=VALID_HASH_A,
+        review_hash=VALID_HASH_B,
+        target_branch="main",
+    )
+    # Omitting actor_token raises ValidationError
+    with pytest.raises(ValidationError):
+        CreateApprovalRequestPayload.model_validate(
+            {
+                "repository_id": "repo_corp",
+                "release_candidate_id": "rc_01",
+                "artifact_binding": binding.model_dump(),
+            }
+        )
+
+    # Supplying actor_token explicitly succeeds
+    payload = CreateApprovalRequestPayload(
+        repository_id="repo_corp",
+        release_candidate_id="rc_01",
+        artifact_binding=binding,
+        actor_token="explicit_token_123",  # noqa: S106
+    )
+    assert payload.actor_token == "explicit_token_123"  # noqa: S105

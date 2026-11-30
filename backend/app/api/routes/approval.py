@@ -57,7 +57,6 @@ class CreateApprovalRequestPayload(BaseModel):
         description="Bound artifact cryptographic hashes"
     )
     actor_token: str = Field(
-        default="mock_token_admin",
         description="Authentication token or actor ID of requester",
     )
     policy: ApprovalPolicy | None = Field(

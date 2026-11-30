@@ -13,6 +13,7 @@ from backend.app.approval.expiration import ExpirationManager
 from backend.app.approval.identity import (
     IdentityProvider,
     LocalTestIdentityProvider,
+    ProductionIdentityProvider,
     UserIdentity,
 )
 from backend.app.approval.models import (
@@ -58,10 +59,15 @@ class ApprovalService:
         release_provider: ReleaseProvider | None = None,
         release_service: ControlledReleaseService | None = None,
     ) -> None:
-        self.identity_provider = identity_provider or LocalTestIdentityProvider(
-            populate_defaults=True
+        self._explicit_identity_provider = identity_provider
+        self._default_test_provider: LocalTestIdentityProvider | None = (
+            None
+            if settings.is_production
+            else LocalTestIdentityProvider(populate_defaults=True)
         )
-        self.auth_engine = auth_engine or AuthorizationEngine()
+        self.auth_engine = auth_engine or AuthorizationEngine(
+            identity_provider=self.identity_provider
+        )
         self.audit_store = audit_store or AuditTrailStore()
         self.state_machine = state_machine or ApprovalStateMachine()
         self.expiration_manager = expiration_manager or ExpirationManager(
@@ -96,6 +102,23 @@ class ApprovalService:
             release_provider=self.release_provider,
             audit_store=self.audit_store,
         )
+
+    @property
+    def identity_provider(self) -> IdentityProvider:
+        """Resolve active identity provider, failing closed in production."""
+        if self._explicit_identity_provider is not None:
+            return self._explicit_identity_provider
+        if settings.is_production:
+            return ProductionIdentityProvider()
+        if self._default_test_provider is None:
+            self._default_test_provider = LocalTestIdentityProvider(
+                populate_defaults=True
+            )
+        return self._default_test_provider
+
+    @identity_provider.setter
+    def identity_provider(self, provider: IdentityProvider | None) -> None:
+        self._explicit_identity_provider = provider
 
     async def authenticate_actor(self, token_or_id: str) -> UserIdentity:
         """Authenticate actor credentials against the configured identity provider."""

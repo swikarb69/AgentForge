@@ -1,5 +1,7 @@
 """Unit tests for release readiness validation engine."""
 
+from typing import Any
+
 from backend.app.approval.models import (
     ApprovalDecision,
     ApprovalPolicy,
@@ -50,6 +52,11 @@ def make_approved_candidate() -> ApprovalRequest:
         status=ApprovalStatus.APPROVED,
         risk_level=ApprovalRiskLevel.LOW,
         decisions=[decision],
+        metadata={
+            "generation_result": {
+                "changes": [{"path": "src/app.py", "content": "print('ready')\n"}]
+            }
+        },
     )
 
 
@@ -70,6 +77,9 @@ class MockVerificationReport:
 
 class MockPlan:
     plan_id = "plan_01"
+    files_to_modify = [type("FileChange", (), {"path": "src/app.py"})()]
+    files_to_create: list[Any] = []
+    tasks: list[Any] = []
 
 
 # ==============================================================================
@@ -241,3 +251,159 @@ def test_readiness_fails_on_plan_id_mismatch() -> None:
     )
     assert report.is_release_ready is False
     assert "plan_verification" in report.failed_checks
+
+
+# ==============================================================================
+# Check 13: Unauthorized Changes & Protected Paths Regression Tests
+# ==============================================================================
+
+
+def test_readiness_check13_rejects_protected_path() -> None:
+    """Test Check 13 blocks candidates when a change modifies a protected path."""
+    engine = ReleaseReadinessEngine()
+    req = make_approved_candidate()
+
+    protected_paths = [
+        ".env",
+        ".env.local",
+        "config/keys/server.key",
+        "a/b/.env.production",
+        "id_rsa",
+        "credentials.secret",
+    ]
+
+    for p in protected_paths:
+        gen_result = {"changes": [{"path": p, "content": "MALICIOUS=true\n"}]}
+        report = engine.evaluate(
+            request=req,
+            plan=MockPlan(),
+            verification_report=MockVerificationReport(),
+            review_report=MockReviewReport(),
+            generation_result=gen_result,
+        )
+        assert report.is_release_ready is False, f"Expected blocked for {p}"
+        assert "unauthorized_changes_check" in report.failed_checks, (
+            f"Missing fail for {p}"
+        )
+        assert any("protected path" in b for b in report.blocking_reasons), (
+            f"Missing blocker for {p}"
+        )
+
+
+def test_readiness_check13_rejects_out_of_scope_file() -> None:
+    """Test Check 13 blocks changes outside authorized plan scope."""
+    engine = ReleaseReadinessEngine()
+    req = make_approved_candidate()
+
+    class ScopedPlan:
+        plan_id = "plan_01"
+        files_to_modify = [type("FileChange", (), {"path": "src/app.py"})()]
+        files_to_create: list[Any] = []
+        tasks: list[Any] = []
+
+    gen_result = {
+        "changes": [{"path": "src/rogue_backdoor.py", "content": "import os\n"}]
+    }
+    report = engine.evaluate(
+        request=req,
+        plan=ScopedPlan(),
+        verification_report=MockVerificationReport(),
+        review_report=MockReviewReport(),
+        generation_result=gen_result,
+    )
+    assert report.is_release_ready is False
+    assert "unauthorized_changes_check" in report.failed_checks
+    assert any("outside authorized plan scope" in b for b in report.blocking_reasons)
+
+
+def test_readiness_check13_passes_valid_authorized_changes() -> None:
+    """Test Check 13 passes when changes are authorized and safe."""
+    engine = ReleaseReadinessEngine()
+    req = make_approved_candidate()
+
+    class ScopedPlan:
+        plan_id = "plan_01"
+        files_to_modify = [
+            type("FileChange", (), {"path": "src/app.py"})(),
+            type("FileChange", (), {"path": "src/utils.py"})(),
+        ]
+        files_to_create: list[Any] = []
+        tasks: list[Any] = []
+
+    gen_result = {
+        "changes": [
+            {"path": "src/app.py", "content": "print('ok')\n"},
+            {"path": "src/utils.py", "content": "print('util')\n"},
+        ]
+    }
+    report = engine.evaluate(
+        request=req,
+        plan=ScopedPlan(),
+        verification_report=MockVerificationReport(),
+        review_report=MockReviewReport(),
+        generation_result=gen_result,
+    )
+    assert report.is_release_ready is True
+    assert "unauthorized_changes_check" in report.passed_checks
+    assert "unauthorized_changes_check" not in report.failed_checks
+
+
+def test_readiness_check13_fails_closed_on_missing_generation_result() -> None:
+    """Test Check 13 fails closed when generation result evidence is absent."""
+    engine = ReleaseReadinessEngine()
+    req = make_approved_candidate()
+    req.metadata = {}  # remove metadata generation result
+
+    report = engine.evaluate(
+        request=req,
+        plan=MockPlan(),
+        verification_report=MockVerificationReport(),
+        review_report=MockReviewReport(),
+        generation_result=None,
+    )
+    assert report.is_release_ready is False
+    assert "unauthorized_changes_check" in report.failed_checks
+    assert any(
+        "Missing required generation result" in b for b in report.blocking_reasons
+    )
+
+
+def test_readiness_check13_fails_closed_on_empty_change_list() -> None:
+    """Test Check 13 fails closed when change list is empty."""
+    engine = ReleaseReadinessEngine()
+    req = make_approved_candidate()
+
+    gen_result = {"changes": []}
+    report = engine.evaluate(
+        request=req,
+        plan=MockPlan(),
+        verification_report=MockVerificationReport(),
+        review_report=MockReviewReport(),
+        generation_result=gen_result,
+    )
+    assert report.is_release_ready is False
+    assert "unauthorized_changes_check" in report.failed_checks
+    assert any("empty" in b.lower() for b in report.blocking_reasons)
+
+
+def test_readiness_check13_fails_closed_on_malformed_change_record() -> None:
+    """Test Check 13 fails closed when change records are malformed."""
+    engine = ReleaseReadinessEngine()
+    req = make_approved_candidate()
+
+    malformed_cases = [
+        {"changes": [{"invalid_key": 123}]},
+        {"changes": [""]},
+        {"changes": "not_a_list"},
+    ]
+
+    for gen_result in malformed_cases:
+        report = engine.evaluate(
+            request=req,
+            plan=MockPlan(),
+            verification_report=MockVerificationReport(),
+            review_report=MockReviewReport(),
+            generation_result=gen_result,
+        )
+        assert report.is_release_ready is False
+        assert "unauthorized_changes_check" in report.failed_checks

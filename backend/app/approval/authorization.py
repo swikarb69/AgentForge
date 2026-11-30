@@ -13,6 +13,7 @@ from backend.app.approval.exceptions import (
 from backend.app.approval.identity import (
     IdentityProvider,
     LocalTestIdentityProvider,
+    ProductionIdentityProvider,
     RepositoryPermission,
     UserIdentity,
 )
@@ -22,6 +23,7 @@ from backend.app.approval.models import (
     ApprovalStatus,
     DecisionOutcome,
 )
+from backend.app.core.config import settings
 
 
 class AuthorizationDecision(BaseModel):
@@ -38,7 +40,20 @@ class AuthorizationEngine:
     """Enforces role-based, repository-level, and separation-of-duties authorization."""
 
     def __init__(self, identity_provider: IdentityProvider | None = None) -> None:
-        self.identity_provider = identity_provider or LocalTestIdentityProvider()
+        if identity_provider is not None:
+            self._identity_provider = identity_provider
+        elif settings.is_production:
+            self._identity_provider = ProductionIdentityProvider()
+        else:
+            self._identity_provider = LocalTestIdentityProvider()
+
+    @property
+    def identity_provider(self) -> IdentityProvider:
+        return self._identity_provider
+
+    @identity_provider.setter
+    def identity_provider(self, provider: IdentityProvider) -> None:
+        self._identity_provider = provider
 
     def check_can_request_approval(
         self, actor: UserIdentity, repository_id: str

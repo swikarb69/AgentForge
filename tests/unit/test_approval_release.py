@@ -77,6 +77,11 @@ def make_approved_request(
         status=ApprovalStatus.APPROVED,
         risk_level=ApprovalRiskLevel.LOW,
         decisions=[decision],
+        metadata={
+            "generation_result": {
+                "changes": [{"path": "src/app.py", "content": "safe release patch\n"}]
+            }
+        },
     )
 
 

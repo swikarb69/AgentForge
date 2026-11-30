@@ -334,3 +334,68 @@ def test_build_context_symbol_aggregation(temp_repo: Path) -> None:
     assert "login" in auth_ctx.target_symbols
     assert "verify_token" in auth_ctx.target_symbols
     assert "hash_password" in auth_ctx.target_symbols
+
+
+def test_context_builder_wildcard_protected_paths(temp_repo: Path) -> None:
+    """Test wildcard protected path matching in SourceContextBuilder."""
+    builder = SourceContextBuilder()
+
+    protected_cases = [
+        ".env",
+        ".env.local",
+        ".env.production",
+        "server.pem",
+        "server.key",
+        "credentials.secret",
+        "id_rsa",
+        "id_rsa.backup",
+        "id_ed25519",
+        "config/keys/server.key",
+        "a/b/.env.local",
+        "SERVER.KEY",
+        ".ENV.LOCAL",
+        "config\\keys\\server.key",
+        "a\\b\\.env.local",
+    ]
+
+    for protected_path in protected_cases:
+        assert builder._is_protected(protected_path) is True, (
+            f"Failed for {protected_path}"
+        )
+
+        # Also test rejection via plan validation in build_context
+        plan = ImplementationPlan(
+            objective="Test",
+            summary="Test",
+            files_to_modify=[
+                FileChange(
+                    path=protected_path,
+                    change_type=ChangeType.MODIFY,
+                    reason="Touch protected",
+                )
+            ],
+        )
+        context = builder.build_context(str(temp_repo), plan)
+        assert not context.is_valid, f"Expected invalid context for {protected_path}"
+        assert any("protected path" in err for err in context.errors), (
+            f"Missing error for {protected_path}"
+        )
+
+
+def test_context_builder_safe_ordinary_paths() -> None:
+    """Test that safe ordinary paths are never flagged as protected."""
+    builder = SourceContextBuilder()
+
+    safe_cases = [
+        "app/main.py",
+        "server.py",
+        "environment.py",
+        "keyboard.py",
+        "my_key.txt",
+        "dotenv.py",
+        "src/auth.py",
+        "utils/helpers.py",
+    ]
+
+    for safe_path in safe_cases:
+        assert builder._is_protected(safe_path) is False, f"Falsely flagged {safe_path}"

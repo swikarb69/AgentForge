@@ -1,5 +1,6 @@
 """Bounded source context builder for code generation."""
 
+import fnmatch
 import hashlib
 from pathlib import Path
 from typing import Any
@@ -27,25 +28,38 @@ class SourceContextBuilder:
             else list(settings.PROTECTED_PATHS)
         )
 
-    def _normalize_path(self, path: str) -> str:
+    def _normalize_path(self, path: str | Path) -> str:
         """Normalize repository-relative path to forward slashes."""
-        return path.strip().replace("\\", "/").lstrip("/")
+        return str(path).strip().replace("\\", "/").lstrip("/")
 
-    def _is_protected(self, normalized_path: str) -> bool:
+    def _is_protected(self, normalized_path: str | Path) -> bool:
         """Check if relative path matches any protected path pattern."""
-        lower_path = normalized_path.lower()
+        lower_path = str(normalized_path).strip().replace("\\", "/").lstrip("/").lower()
+        if not lower_path:
+            return False
         parts = lower_path.split("/")
+        file_name = parts[-1]
 
         for protected in self.protected_paths:
-            prot_lower = protected.lower().strip().replace("\\", "/").lstrip("/")
-            if not prot_lower:
+            prot_clean = str(protected).strip().replace("\\", "/").lstrip("/").lower()
+            if not prot_clean:
                 continue
-            if prot_lower in parts:
-                return True
-            if lower_path == prot_lower or lower_path.startswith(f"{prot_lower}/"):
-                return True
-            if lower_path.endswith(f"/{prot_lower}"):
-                return True
+
+            if "/" in prot_clean:
+                if fnmatch.fnmatch(lower_path, prot_clean):
+                    return True
+                if any(
+                    fnmatch.fnmatch("/".join(parts[i:]), prot_clean)
+                    for i in range(len(parts))
+                ):
+                    return True
+            else:
+                if fnmatch.fnmatch(file_name, prot_clean):
+                    return True
+                if any(fnmatch.fnmatch(part, prot_clean) for part in parts):
+                    return True
+                if fnmatch.fnmatch(lower_path, prot_clean):
+                    return True
 
         return False
 

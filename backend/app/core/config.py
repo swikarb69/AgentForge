@@ -95,10 +95,14 @@ class Settings(BaseSettings):
     PROTECTED_PATHS: list[str] = [
         ".env",
         ".env.*",
+        ".env*",
         "id_rsa",
+        "id_rsa*",
         "id_ed25519",
+        "id_ed25519*",
         "*.pem",
         "*.key",
+        "*.secret",
         "secrets.json",
         "credentials.json",
     ]

@@ -235,3 +235,70 @@ def test_validator_no_changes(
 
     assert result.valid is True
     assert any("No file changes" in w for w in result.warnings)
+
+
+def test_validator_wildcard_protected_paths(
+    sample_plan: ImplementationPlan, sample_context: SourceContext
+) -> None:
+    """Test wildcard protected path matching in PatchValidator."""
+    validator = PatchValidator()
+
+    protected_cases = [
+        ".env",
+        ".env.local",
+        ".env.production",
+        "server.pem",
+        "server.key",
+        "credentials.secret",
+        "id_rsa",
+        "id_rsa.backup",
+        "id_ed25519",
+        "config/keys/server.key",
+        "a/b/.env.local",
+        "SERVER.KEY",
+        ".ENV.LOCAL",
+        "config\\keys\\server.key",
+        "a\\b\\.env.local",
+    ]
+
+    for protected_path in protected_cases:
+        assert validator._is_protected(protected_path) is True, (
+            f"Failed for {protected_path}"
+        )
+
+        changes = [
+            GeneratedFileChange(
+                path="src/auth.py",
+                change_type=ChangeType.MODIFY,
+                content="SECRET=1\n",
+            )
+        ]
+        changes[0].path = protected_path
+        result = validator.validate(changes, sample_plan, sample_context)
+        assert result.valid is False, (
+            f"Expected invalid patch validation for {protected_path}"
+        )
+        assert any("protected path" in f for f in result.path_safety_findings), (
+            f"Missing finding for {protected_path}"
+        )
+
+
+def test_validator_safe_ordinary_paths() -> None:
+    """Test that safe ordinary paths are not flagged as protected by PatchValidator."""
+    validator = PatchValidator()
+
+    safe_cases = [
+        "app/main.py",
+        "server.py",
+        "environment.py",
+        "keyboard.py",
+        "my_key.txt",
+        "dotenv.py",
+        "src/auth.py",
+        "utils/helpers.py",
+    ]
+
+    for safe_path in safe_cases:
+        assert validator._is_protected(safe_path) is False, (
+            f"Falsely flagged {safe_path}"
+        )

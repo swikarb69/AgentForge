@@ -1,5 +1,6 @@
 """Release readiness evaluation engine and artifact validation."""
 
+import fnmatch
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -12,6 +13,45 @@ from backend.app.approval.models import (
     ApprovalStatus,
 )
 from backend.app.approval.policies import ApprovalPolicyEvaluator
+from backend.app.core.config import settings
+
+
+def _is_protected_path(
+    path: str | Path, protected_patterns: list[str] | None = None
+) -> bool:
+    """Check if path matches protected path pattern using case-insensitive fnmatch."""
+    patterns = (
+        protected_patterns
+        if protected_patterns is not None
+        else list(settings.PROTECTED_PATHS)
+    )
+    lower_path = str(path).strip().replace("\\", "/").lstrip("/").lower()
+    if not lower_path:
+        return False
+    parts = lower_path.split("/")
+    file_name = parts[-1]
+
+    for protected in patterns:
+        prot_clean = str(protected).strip().replace("\\", "/").lstrip("/").lower()
+        if not prot_clean:
+            continue
+        if "/" in prot_clean:
+            if fnmatch.fnmatch(lower_path, prot_clean):
+                return True
+            if any(
+                fnmatch.fnmatch("/".join(parts[i:]), prot_clean)
+                for i in range(len(parts))
+            ):
+                return True
+        else:
+            if fnmatch.fnmatch(file_name, prot_clean):
+                return True
+            if any(fnmatch.fnmatch(part, prot_clean) for part in parts):
+                return True
+            if fnmatch.fnmatch(lower_path, prot_clean):
+                return True
+
+    return False
 
 
 class ReadinessStatus(StrEnum):
@@ -472,14 +512,198 @@ class ReleaseReadinessEngine:
             blockers.append(msg)
 
         # Check 13: Unauthorized changes / protected paths
-        checks.append(
-            ReadinessCheck(
-                check_name="unauthorized_changes_check",
-                passed=True,
-                details="No unauthorized modifications to protected files or paths.",
+        changes_source = generation_result
+        if changes_source is None and request.metadata:
+            changes_source = request.metadata.get(
+                "generation_result"
+            ) or request.metadata.get("changes")
+
+        if changes_source is None:
+            msg = (
+                "Missing required generation result: "
+                "cannot verify change authorization."
             )
-        )
-        passed_names.append("unauthorized_changes_check")
+            checks.append(
+                ReadinessCheck(
+                    check_name="unauthorized_changes_check",
+                    passed=False,
+                    details=msg,
+                )
+            )
+            failed_names.append("unauthorized_changes_check")
+            blockers.append(msg)
+        else:
+            raw_changes: Any = None
+            if isinstance(changes_source, dict):
+                raw_changes = (
+                    changes_source.get("changes")
+                    if "changes" in changes_source
+                    else changes_source
+                )
+            elif hasattr(changes_source, "changes"):
+                raw_changes = changes_source.changes
+            elif isinstance(changes_source, list):
+                raw_changes = changes_source
+
+            if not isinstance(raw_changes, list):
+                msg = (
+                    "Malformed generation result: expected list of changes, "
+                    f"got {type(raw_changes).__name__}."
+                )
+                checks.append(
+                    ReadinessCheck(
+                        check_name="unauthorized_changes_check",
+                        passed=False,
+                        details=msg,
+                    )
+                )
+                failed_names.append("unauthorized_changes_check")
+                blockers.append(msg)
+            elif len(raw_changes) == 0:
+                msg = (
+                    "Proposed change list is empty: "
+                    "no change evidence available to verify."
+                )
+                checks.append(
+                    ReadinessCheck(
+                        check_name="unauthorized_changes_check",
+                        passed=False,
+                        details=msg,
+                    )
+                )
+                failed_names.append("unauthorized_changes_check")
+                blockers.append(msg)
+            else:
+                authorized_files: set[str] | None = None
+                if plan is not None:
+                    auth_set: set[str] = set()
+                    for fc in getattr(plan, "files_to_modify", []) or []:
+                        p_val = (
+                            fc.path
+                            if hasattr(fc, "path")
+                            else (fc.get("path") if isinstance(fc, dict) else None)
+                        )
+                        if p_val:
+                            p_str = str(p_val).strip().replace("\\", "/")
+                            auth_set.add(p_str.lstrip("/").lower())
+                    for fc in getattr(plan, "files_to_create", []) or []:
+                        p_val = (
+                            fc.path
+                            if hasattr(fc, "path")
+                            else (fc.get("path") if isinstance(fc, dict) else None)
+                        )
+                        if p_val:
+                            p_str = str(p_val).strip().replace("\\", "/")
+                            auth_set.add(p_str.lstrip("/").lower())
+                    tp = getattr(plan, "test_plan", None)
+                    if tp is not None:
+                        for tf in getattr(tp, "tests_to_modify", []) or []:
+                            auth_set.add(
+                                str(tf).strip().replace("\\", "/").lstrip("/").lower()
+                            )
+                        for tf in getattr(tp, "tests_to_add", []) or []:
+                            auth_set.add(
+                                str(tf).strip().replace("\\", "/").lstrip("/").lower()
+                            )
+                    for task in getattr(plan, "tasks", []) or []:
+                        tf_list = (
+                            task.target_files
+                            if hasattr(task, "target_files")
+                            else (
+                                task.get("target_files", [])
+                                if isinstance(task, dict)
+                                else []
+                            )
+                        )
+                        for tf in tf_list or []:
+                            auth_set.add(
+                                str(tf).strip().replace("\\", "/").lstrip("/").lower()
+                            )
+                    for tf in getattr(plan, "authorized_files", []) or []:
+                        auth_set.add(
+                            str(tf).strip().replace("\\", "/").lstrip("/").lower()
+                        )
+                    for tf in getattr(plan, "target_files", []) or []:
+                        auth_set.add(
+                            str(tf).strip().replace("\\", "/").lstrip("/").lower()
+                        )
+
+                    if (
+                        auth_set
+                        or hasattr(plan, "files_to_modify")
+                        or hasattr(plan, "tasks")
+                    ):
+                        authorized_files = auth_set
+
+                unauthorized_issues: list[str] = []
+                malformed_issues: list[str] = []
+                protected_issues: list[str] = []
+
+                for change_item in raw_changes:
+                    change_path: str | None = None
+                    if isinstance(change_item, dict):
+                        change_path = change_item.get("path") or change_item.get(
+                            "file_path"
+                        )
+                    elif hasattr(change_item, "path"):
+                        change_path = change_item.path
+                    elif hasattr(change_item, "file_path"):
+                        change_path = change_item.file_path
+                    elif isinstance(change_item, str):
+                        change_path = change_item
+
+                    if (
+                        not change_path
+                        or not isinstance(change_path, str)
+                        or not change_path.strip()
+                    ):
+                        malformed_issues.append(
+                            f"Malformed change record: {change_item}"
+                        )
+                        continue
+
+                    norm = change_path.strip().replace("\\", "/").lstrip("/")
+                    norm_lower = norm.lower()
+
+                    if _is_protected_path(norm):
+                        protected_issues.append(
+                            f"Proposed change targets protected path: '{norm}'"
+                        )
+
+                    if (
+                        authorized_files is not None
+                        and norm_lower not in authorized_files
+                    ):
+                        unauthorized_issues.append(
+                            f"Proposed change '{norm}' is outside authorized plan scope"
+                        )
+
+                if malformed_issues or protected_issues or unauthorized_issues:
+                    all_issues = (
+                        malformed_issues + protected_issues + unauthorized_issues
+                    )
+                    msg = "; ".join(all_issues)
+                    checks.append(
+                        ReadinessCheck(
+                            check_name="unauthorized_changes_check",
+                            passed=False,
+                            details=msg,
+                        )
+                    )
+                    failed_names.append("unauthorized_changes_check")
+                    blockers.append(msg)
+                else:
+                    checks.append(
+                        ReadinessCheck(
+                            check_name="unauthorized_changes_check",
+                            passed=True,
+                            details=(
+                                f"All {len(raw_changes)} proposed file change(s) "
+                                "verified safe and authorized."
+                            ),
+                        )
+                    )
+                    passed_names.append("unauthorized_changes_check")
 
         # Determine overall readiness status
         if len(failed_names) == 0 and len(blockers) == 0:
