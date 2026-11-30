@@ -1204,3 +1204,97 @@ def test_existing_workflows_select_intended_provider(
         settings.GENERATION_PROVIDER = orig_gen
         settings.GEMINI_API_KEY = orig_key
         settings.OPENAI_API_KEY = orig_oai_key
+
+
+def test_gemini_http_options_timeout_conversion() -> None:
+    """Verify timeout_seconds is converted to milliseconds for types.HttpOptions."""
+    from unittest.mock import patch
+
+    # 1. timeout_seconds=60 -> 60,000 ms
+    with patch("google.genai.Client") as mock_client_cls:
+        GeminiCodeGenerationProvider(
+            api_key="mocked-gemini-test-key",
+            timeout_seconds=60,
+        )
+        mock_client_cls.assert_called_once()
+        opts = mock_client_cls.call_args.kwargs.get("http_options")
+        assert opts is not None
+        assert opts.timeout == 60_000
+
+    # 2. timeout_seconds=30 -> 30,000 ms
+    with patch("google.genai.Client") as mock_client_cls:
+        GeminiCodeGenerationProvider(
+            api_key="mocked-gemini-test-key",
+            timeout_seconds=30,
+        )
+        opts = mock_client_cls.call_args.kwargs.get("http_options")
+        assert opts is not None
+        assert opts.timeout == 30_000
+
+    # 3. Explicit timeout_seconds=None falls back to settings (60 -> 60000 ms)
+    with patch("google.genai.Client") as mock_client_cls:
+        GeminiCodeGenerationProvider(
+            api_key="mocked-gemini-test-key",
+            timeout_seconds=None,
+        )
+        opts = mock_client_cls.call_args.kwargs.get("http_options")
+        assert opts is not None
+        assert opts.timeout == 60_000
+
+    # 4. Omitting the parameter also falls back to settings (60 -> 60000 ms)
+    with patch("google.genai.Client") as mock_client_cls:
+        GeminiCodeGenerationProvider(
+            api_key="mocked-gemini-test-key",
+        )
+        opts = mock_client_cls.call_args.kwargs.get("http_options")
+        assert opts is not None
+        assert opts.timeout == 60_000
+
+
+def test_gemini_http_client_injection_with_timeout_conversion() -> None:
+    """Verify HTTP client injection is preserved alongside timeout_ms conversion."""
+    from unittest.mock import MagicMock, patch
+
+    custom_http_client = MagicMock(spec=httpx.AsyncClient)
+    with patch("google.genai.Client") as mock_client_cls:
+        GeminiCodeGenerationProvider(
+            api_key="mocked-gemini-test-key",
+            timeout_seconds=45,
+            http_client=custom_http_client,
+        )
+        mock_client_cls.assert_called_once()
+        opts = mock_client_cls.call_args.kwargs.get("http_options")
+        assert opts is not None
+        assert opts.timeout == 45_000
+        assert opts.httpx_async_client is custom_http_client
+
+
+@pytest.mark.anyio
+async def test_gemini_outer_generation_timeout_in_seconds(
+    sample_plan: ImplementationPlan,
+) -> None:
+    """Verify outer generation timeout uses seconds via anyio.fail_after."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    import anyio
+
+    mock_client = MagicMock()
+
+    async def slow_generate(*args: Any, **kwargs: Any) -> Any:
+        await anyio.sleep(1.2)
+
+    mock_client.aio.models.generate_content = AsyncMock(side_effect=slow_generate)
+    provider = GeminiCodeGenerationProvider(
+        api_key="mocked-gemini-key",
+        max_attempts=1,
+        client=mock_client,
+    )
+    request = GenerationRequest(
+        generation_id="GEN-OUTER-TIMEOUT",
+        plan=sample_plan,
+        repository_path="/workspace/test",
+        permitted_files=["app/auth.py"],
+        timeout_seconds=1,
+    )
+    with pytest.raises(TimeoutError, match=r"timed out after 1\.0s"):
+        await provider.generate(request, {})

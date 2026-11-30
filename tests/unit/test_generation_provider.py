@@ -159,8 +159,12 @@ async def test_mock_provider_custom_changes(
 @pytest.mark.anyio
 async def test_gemini_provider_requires_api_key(
     sample_plan: ImplementationPlan,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify Gemini provider raises error when api_key is missing."""
+    from backend.app.core.config import settings
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
     with pytest.raises(ValueError, match="Gemini API key is not configured"):
         GeminiCodeGenerationProvider(api_key=None)
 

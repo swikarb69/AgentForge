@@ -443,8 +443,12 @@ class GeminiCodeGenerationProvider(CodeGenerationProvider):
         else:
             from google.genai import Client, types
 
+            timeout_ms = (
+                int(self._timeout_seconds * 1000) if self._timeout_seconds else None
+            )
+
             http_opts = types.HttpOptions(
-                timeout=int(self._timeout_seconds) if self._timeout_seconds else None,
+                timeout=timeout_ms,
                 httpx_async_client=http_client,
             )
             self._client = Client(
