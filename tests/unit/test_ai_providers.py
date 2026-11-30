@@ -1210,7 +1210,7 @@ def test_gemini_http_options_timeout_conversion() -> None:
     """Verify timeout_seconds is converted to milliseconds for types.HttpOptions."""
     from unittest.mock import patch
 
-    # 1. timeout_seconds=60 -> 60,000 ms
+    # 1. timeout_seconds=60 -> 60,000 ms, api_version="v1beta"
     with patch("google.genai.Client") as mock_client_cls:
         GeminiCodeGenerationProvider(
             api_key="mocked-gemini-test-key",
@@ -1219,9 +1219,10 @@ def test_gemini_http_options_timeout_conversion() -> None:
         mock_client_cls.assert_called_once()
         opts = mock_client_cls.call_args.kwargs.get("http_options")
         assert opts is not None
+        assert opts.api_version == "v1beta"
         assert opts.timeout == 60_000
 
-    # 2. timeout_seconds=30 -> 30,000 ms
+    # 2. timeout_seconds=30 -> 30,000 ms, api_version="v1beta"
     with patch("google.genai.Client") as mock_client_cls:
         GeminiCodeGenerationProvider(
             api_key="mocked-gemini-test-key",
@@ -1229,6 +1230,7 @@ def test_gemini_http_options_timeout_conversion() -> None:
         )
         opts = mock_client_cls.call_args.kwargs.get("http_options")
         assert opts is not None
+        assert opts.api_version == "v1beta"
         assert opts.timeout == 30_000
 
     # 3. Explicit timeout_seconds=None falls back to settings (60 -> 60000 ms)
@@ -1239,6 +1241,7 @@ def test_gemini_http_options_timeout_conversion() -> None:
         )
         opts = mock_client_cls.call_args.kwargs.get("http_options")
         assert opts is not None
+        assert opts.api_version == "v1beta"
         assert opts.timeout == 60_000
 
     # 4. Omitting the parameter also falls back to settings (60 -> 60000 ms)
@@ -1248,6 +1251,7 @@ def test_gemini_http_options_timeout_conversion() -> None:
         )
         opts = mock_client_cls.call_args.kwargs.get("http_options")
         assert opts is not None
+        assert opts.api_version == "v1beta"
         assert opts.timeout == 60_000
 
 
@@ -1265,6 +1269,7 @@ def test_gemini_http_client_injection_with_timeout_conversion() -> None:
         mock_client_cls.assert_called_once()
         opts = mock_client_cls.call_args.kwargs.get("http_options")
         assert opts is not None
+        assert opts.api_version == "v1beta"
         assert opts.timeout == 45_000
         assert opts.httpx_async_client is custom_http_client
 

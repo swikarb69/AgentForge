@@ -448,6 +448,7 @@ class GeminiCodeGenerationProvider(CodeGenerationProvider):
             )
 
             http_opts = types.HttpOptions(
+                api_version="v1beta",
                 timeout=timeout_ms,
                 httpx_async_client=http_client,
             )
