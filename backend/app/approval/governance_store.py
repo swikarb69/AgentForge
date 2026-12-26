@@ -1,0 +1,912 @@
+"""Durable SQLite persistence for approvals, audit chains, and release locks.
+
+Provides restart-safe storage for approval requests, append-only SQLite
+immutability-protected hash-chained audit events, and atomic database-backed
+release reservations with dry-run isolation, repository scoping, idempotency
+conflict detection, and stale IN_PROGRESS lease recovery.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from pathlib import Path
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from backend.app.approval.artifact_vault import (
+    SqliteArtifactVault,
+    resolve_vault_db_path,
+)
+from backend.app.approval.exceptions import ApprovalError, ReleaseConflictError
+from backend.app.approval.models import ApprovalRequest
+from backend.app.approval.release_models import ReleaseExecutionRecord
+
+if TYPE_CHECKING:
+    from backend.app.approval.audit import AuditEventRecord
+
+
+class ReleaseReservationStatus(StrEnum):
+    """Outcome of attempting to reserve a release execution slot."""
+
+    RESERVED = "reserved"
+    REPLAY = "replay"
+
+
+@dataclass(frozen=True)
+class ReleaseReservation:
+    """Atomic lease handle or validated idempotent replay record."""
+
+    status: ReleaseReservationStatus
+    release_id: str
+    lease_owner: str
+    release_branch: str | None = None
+    is_recovery: bool = False
+    existing_result: ReleaseExecutionRecord | None = None
+
+
+class SqliteGovernanceStore:
+    """SQLite-backed storage for governance state and release serialization.
+
+    Threat boundary note: SQLite BEFORE UPDATE / BEFORE DELETE triggers enforce
+    application- and SQL-level immutability on binding columns, but cannot
+    prevent tampering by an attacker who already holds unrestricted OS file or
+    database-owner privileges (out-of-band DB-owner threat).
+    """
+
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        *,
+        vault: SqliteArtifactVault | None = None,
+        lease_ttl_seconds: float = 300.0,
+    ) -> None:
+        self._lease_ttl_seconds = lease_ttl_seconds
+        if vault is not None:
+            self._db_target = vault.db_target
+            mem_handle = vault.shared_memory_handle()
+            if mem_handle is not None:
+                self._mem_conn: sqlite3.Connection | None = mem_handle[0]
+                self._lock = mem_handle[1]
+                self._is_memory = True
+            else:
+                self._mem_conn = None
+                self._lock = threading.Lock()
+                self._is_memory = False
+        else:
+            self._db_target = resolve_vault_db_path(db_path)
+            self._is_memory = self._db_target == ":memory:"
+            self._lock = threading.Lock()
+            self._mem_conn = (
+                sqlite3.connect(":memory:", check_same_thread=False)
+                if self._is_memory
+                else None
+            )
+            if self._mem_conn is not None:
+                self._mem_conn.row_factory = sqlite3.Row
+
+        if not self._is_memory:
+            Path(self._db_target).parent.mkdir(parents=True, exist_ok=True)
+
+        conn = self._connect()
+        try:
+            self._init_schema(conn)
+        finally:
+            if not self._is_memory:
+                conn.close()
+
+    def _connect(self) -> sqlite3.Connection:
+        if self._is_memory:
+            if self._mem_conn is None:
+                raise ApprovalError(
+                    "In-memory SQLite governance store not initialized."
+                )
+            return self._mem_conn
+        conn = sqlite3.connect(self._db_target, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def _init_schema(self, conn: sqlite3.Connection) -> None:
+        with self._lock:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS approval_requests (
+                    approval_id TEXT PRIMARY KEY,
+                    repository_id TEXT NOT NULL,
+                    release_candidate_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    patch_hash TEXT NOT NULL,
+                    artifact_id TEXT,
+                    binding_seal TEXT NOT NULL,
+                    request_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_approval_requests_repo_cand
+                ON approval_requests (repository_id, release_candidate_id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS approval_audit_events (
+                    row_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT UNIQUE NOT NULL,
+                    approval_id TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    actor_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    previous_event_hash TEXT NOT NULL,
+                    event_hash TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    UNIQUE (approval_id, sequence)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_audit_events_approval
+                ON approval_audit_events (approval_id, row_seq)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_audit_events_immutable_update
+                BEFORE UPDATE ON approval_audit_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'approval_audit_events are append-only');
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_audit_events_immutable_delete
+                BEFORE DELETE ON approval_audit_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'approval_audit_events are append-only');
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS release_executions (
+                    release_id TEXT PRIMARY KEY,
+                    repository_id TEXT NOT NULL,
+                    approval_id TEXT NOT NULL,
+                    candidate_id TEXT NOT NULL,
+                    dry_run INTEGER NOT NULL CHECK (dry_run IN (0, 1)),
+                    patch_hash TEXT NOT NULL,
+                    artifact_id TEXT,
+                    idempotency_key TEXT,
+                    release_branch TEXT,
+                    status TEXT NOT NULL CHECK (
+                        status IN ('IN_PROGRESS', 'SUCCEEDED', 'FAILED')
+                    ),
+                    lease_owner TEXT NOT NULL,
+                    lease_expires_at TEXT NOT NULL,
+                    result_json TEXT,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_release_live_approval_scope
+                ON release_executions (dry_run, repository_id, approval_id)
+                WHERE dry_run = 0
+                """
+            )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_release_idempotency_scope
+                ON release_executions (dry_run, repository_id, idempotency_key)
+                WHERE idempotency_key IS NOT NULL
+                """
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+                VALUES (2, 'governance_store_v2', ?)
+                """,
+                (datetime.now(UTC).isoformat(),),
+            )
+            # Migration v3: approval binding immutability triggers & release_branch
+            cols = {
+                str(r["name"])
+                for r in conn.execute(
+                    "PRAGMA table_info(release_executions)"
+                ).fetchall()
+            }
+            if "release_branch" not in cols:
+                conn.execute(
+                    "ALTER TABLE release_executions ADD COLUMN release_branch TEXT"
+                )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_approval_requests_immutable_binding
+                BEFORE UPDATE ON approval_requests
+                WHEN
+                    NEW.approval_id != OLD.approval_id
+                    OR NEW.repository_id != OLD.repository_id
+                    OR NEW.release_candidate_id != OLD.release_candidate_id
+                    OR LOWER(NEW.patch_hash) != LOWER(OLD.patch_hash)
+                    OR IFNULL(NEW.artifact_id, '') != IFNULL(OLD.artifact_id, '')
+                    OR LOWER(NEW.binding_seal) != LOWER(OLD.binding_seal)
+                BEGIN
+                    SELECT RAISE(
+                        ABORT,
+                        'Immutable approval binding columns cannot be modified'
+                    );
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_approval_requests_no_delete
+                BEFORE DELETE ON approval_requests
+                BEGIN
+                    SELECT RAISE(
+                        ABORT,
+                        'approval_requests cannot be deleted once persisted'
+                    );
+                END
+                """
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+                VALUES (3, 'governance_store_v3_immutability_and_recovery', ?)
+                """,
+                (datetime.now(UTC).isoformat(),),
+            )
+            conn.commit()
+
+    # ------------------------------------------------------------------
+    # Approval request persistence
+    # ------------------------------------------------------------------
+
+    def save_request(self, request: ApprovalRequest) -> None:
+        """Persist or update an approval request atomically."""
+        binding_seal = (
+            request.binding_seal or request.artifact_binding.compute_binding_seal()
+        )
+        payload = request.model_dump(mode="json")
+        request_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+
+        conn = self._connect()
+        try:
+            with self._lock:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    existing = conn.execute(
+                        """
+                        SELECT patch_hash, artifact_id, binding_seal
+                        FROM approval_requests
+                        WHERE approval_id = ?
+                        """,
+                        (request.approval_id,),
+                    ).fetchone()
+                    if existing is not None:
+                        if (
+                            str(existing["patch_hash"]).lower()
+                            != request.artifact_binding.patch_hash.lower()
+                            or str(existing["binding_seal"]).lower()
+                            != binding_seal.lower()
+                        ):
+                            raise ApprovalError(
+                                f"Post-creation mutation of artifact binding detected "
+                                f"for approval '{request.approval_id}'."
+                            )
+
+                    conn.execute(
+                        """
+                        INSERT INTO approval_requests (
+                            approval_id,
+                            repository_id,
+                            release_candidate_id,
+                            status,
+                            patch_hash,
+                            artifact_id,
+                            binding_seal,
+                            request_json,
+                            created_at,
+                            updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(approval_id) DO UPDATE SET
+                            status = excluded.status,
+                            request_json = excluded.request_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            request.approval_id,
+                            request.repository_id,
+                            request.release_candidate_id,
+                            request.status.value,
+                            request.artifact_binding.patch_hash,
+                            request.artifact_binding.artifact_id,
+                            binding_seal,
+                            request_json,
+                            request.created_at,
+                            request.updated_at,
+                        ),
+                    )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+        finally:
+            if not self._is_memory:
+                conn.close()
+
+    @staticmethod
+    def _validate_and_decode_request(row: sqlite3.Row) -> ApprovalRequest:
+        """Deserialize and verify cryptographic binding seal & columns for a row."""
+        approval_id = str(row["approval_id"])
+        try:
+            req = ApprovalRequest.model_validate_json(str(row["request_json"]))
+        except Exception as exc:
+            raise ApprovalError(
+                f"Stored approval '{approval_id}' is malformed or corrupted."
+            ) from exc
+
+        if (
+            req.approval_id != approval_id
+            or req.repository_id != str(row["repository_id"])
+            or req.release_candidate_id != str(row["release_candidate_id"])
+            or req.artifact_binding.patch_hash.lower() != str(row["patch_hash"]).lower()
+            or req.artifact_binding.artifact_id != row["artifact_id"]
+            or (req.binding_seal or "").lower() != str(row["binding_seal"]).lower()
+            or not req.verify_binding_seal()
+        ):
+            raise ApprovalError(
+                f"Stored approval '{approval_id}' failed cryptographic binding "
+                "integrity verification."
+            )
+        return req
+
+    def get_request(self, approval_id: str) -> ApprovalRequest | None:
+        """Load and verify an approval request from SQLite if present."""
+        conn = self._connect()
+        try:
+            with self._lock:
+                row = conn.execute(
+                    """
+                    SELECT approval_id,
+                           repository_id,
+                           release_candidate_id,
+                           patch_hash,
+                           artifact_id,
+                           binding_seal,
+                           request_json
+                    FROM approval_requests
+                    WHERE approval_id = ?
+                    """,
+                    (approval_id.strip(),),
+                ).fetchone()
+        finally:
+            if not self._is_memory:
+                conn.close()
+
+        if row is None:
+            return None
+        return self._validate_and_decode_request(row)
+
+    def list_requests(self) -> list[ApprovalRequest]:
+        """Return all persisted approval requests after verifying every binding seal."""
+        conn = self._connect()
+        try:
+            with self._lock:
+                rows = conn.execute(
+                    """
+                    SELECT approval_id,
+                           repository_id,
+                           release_candidate_id,
+                           patch_hash,
+                           artifact_id,
+                           binding_seal,
+                           request_json
+                    FROM approval_requests
+                    ORDER BY created_at ASC
+                    """
+                ).fetchall()
+        finally:
+            if not self._is_memory:
+                conn.close()
+        return [self._validate_and_decode_request(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Audit event persistence
+    # ------------------------------------------------------------------
+
+    def append_audit_event(self, event: AuditEventRecord) -> None:
+        """Append an immutable AuditEventRecord if not already recorded."""
+        record_json = json.dumps(
+            event.model_dump(mode="json"), separators=(",", ":"), ensure_ascii=True
+        )
+        conn = self._connect()
+        try:
+            with self._lock:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO approval_audit_events (
+                            event_id,
+                            approval_id,
+                            sequence,
+                            actor_id,
+                            action,
+                            timestamp,
+                            previous_event_hash,
+                            event_hash,
+                            record_json
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            event.event_id,
+                            event.approval_id,
+                            event.sequence,
+                            event.actor_id,
+                            event.action,
+                            event.timestamp,
+                            event.previous_event_hash,
+                            event.event_hash,
+                            record_json,
+                        ),
+                    )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+        finally:
+            if not self._is_memory:
+                conn.close()
+
+    def load_audit_events(
+        self, approval_id: str | None = None
+    ) -> list[AuditEventRecord]:
+        """Load persisted audit event records in exact append order."""
+        from backend.app.approval.audit import AuditEventRecord
+
+        conn = self._connect()
+        try:
+            with self._lock:
+                if approval_id is not None:
+                    rows = conn.execute(
+                        """
+                        SELECT record_json
+                        FROM approval_audit_events
+                        WHERE approval_id = ?
+                        ORDER BY sequence ASC, row_seq ASC
+                        """,
+                        (approval_id,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT record_json
+                        FROM approval_audit_events
+                        ORDER BY row_seq ASC
+                        """
+                    ).fetchall()
+        finally:
+            if not self._is_memory:
+                conn.close()
+
+        return [
+            AuditEventRecord.model_validate_json(str(r["record_json"])) for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # Atomic release reservations, idempotency & stale lease recovery
+    # ------------------------------------------------------------------
+
+    def reserve_release(
+        self,
+        *,
+        repository_id: str,
+        approval_id: str,
+        candidate_id: str,
+        dry_run: bool,
+        patch_hash: str,
+        artifact_id: str | None,
+        idempotency_key: str | None,
+        release_branch: str | None = None,
+        lease_ttl_seconds: float | None = None,
+    ) -> ReleaseReservation:
+        """Atomically acquire a release execution lease or detect replay/conflict."""
+        clean_repo = repository_id.strip()
+        clean_approval = approval_id.strip()
+        clean_cand = candidate_id.strip()
+        clean_hash = patch_hash.strip().lower()
+        clean_key = idempotency_key.strip() if idempotency_key else None
+        dry_flag = 1 if dry_run else 0
+        now = datetime.now(UTC)
+        now_iso = now.isoformat()
+        ttl = (
+            lease_ttl_seconds
+            if lease_ttl_seconds is not None
+            else self._lease_ttl_seconds
+        )
+        lease_expires_iso = (now + timedelta(seconds=ttl)).isoformat()
+        release_id = f"rel-{uuid4().hex[:12]}"
+        lease_owner = f"lease-{uuid4().hex}"
+
+        conn = self._connect()
+        try:
+            with self._lock:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    # 1. Check idempotency_key scope within (dry_run, repository_id)
+                    if clean_key is not None:
+                        key_row = conn.execute(
+                            """
+                            SELECT * FROM release_executions
+                            WHERE dry_run = ?
+                              AND repository_id = ?
+                              AND idempotency_key = ?
+                            """,
+                            (dry_flag, clean_repo, clean_key),
+                        ).fetchone()
+                        if key_row is not None:
+                            if (
+                                str(key_row["patch_hash"]).lower() != clean_hash
+                                or str(key_row["approval_id"]) != clean_approval
+                            ):
+                                raise ReleaseConflictError(
+                                    f"Idempotency key '{clean_key}' is already bound "
+                                    "to a different approval or patch hash."
+                                )
+                            return self._handle_existing_row(
+                                conn=conn,
+                                row=key_row,
+                                now=now,
+                                now_iso=now_iso,
+                                new_release_id=release_id,
+                                new_lease_owner=lease_owner,
+                                new_lease_expires_iso=lease_expires_iso,
+                                new_artifact_id=artifact_id,
+                                new_release_branch=release_branch,
+                            )
+
+                    # 2. Live releases: block duplicates per (repo, approval)
+                    if not dry_run:
+                        live_row = conn.execute(
+                            """
+                            SELECT * FROM release_executions
+                            WHERE dry_run = 0
+                              AND repository_id = ?
+                              AND approval_id = ?
+                            """,
+                            (clean_repo, clean_approval),
+                        ).fetchone()
+                        if live_row is not None:
+                            if str(live_row["patch_hash"]).lower() != clean_hash:
+                                raise ReleaseConflictError(
+                                    f"Existing release for approval '{clean_approval}' "
+                                    "is bound to a different patch hash."
+                                )
+                            return self._handle_existing_row(
+                                conn=conn,
+                                row=live_row,
+                                now=now,
+                                now_iso=now_iso,
+                                new_release_id=release_id,
+                                new_lease_owner=lease_owner,
+                                new_lease_expires_iso=lease_expires_iso,
+                                new_artifact_id=artifact_id,
+                                new_release_branch=release_branch,
+                            )
+                    else:
+                        # For dry runs without a key, reject concurrent dry run
+                        active_dry = conn.execute(
+                            """
+                            SELECT * FROM release_executions
+                            WHERE dry_run = 1
+                              AND repository_id = ?
+                              AND approval_id = ?
+                              AND status = 'IN_PROGRESS'
+                            ORDER BY created_at DESC
+                            LIMIT 1
+                            """,
+                            (clean_repo, clean_approval),
+                        ).fetchone()
+                        if active_dry is not None:
+                            exp_dt = datetime.fromisoformat(
+                                str(active_dry["lease_expires_at"])
+                            )
+                            if now < exp_dt:
+                                raise ReleaseConflictError(
+                                    f"Concurrent dry-run release already in progress "
+                                    f"for approval '{clean_approval}'."
+                                )
+
+                    # 3. Insert brand new IN_PROGRESS reservation
+                    conn.execute(
+                        """
+                        INSERT INTO release_executions (
+                            release_id,
+                            repository_id,
+                            approval_id,
+                            candidate_id,
+                            dry_run,
+                            patch_hash,
+                            artifact_id,
+                            idempotency_key,
+                            release_branch,
+                            status,
+                            lease_owner,
+                            lease_expires_at,
+                            result_json,
+                            error_message,
+                            created_at,
+                            updated_at
+                        )
+                        VALUES (
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                            'IN_PROGRESS', ?, ?, NULL, NULL, ?, ?
+                        )
+                        """,
+                        (
+                            release_id,
+                            clean_repo,
+                            clean_approval,
+                            clean_cand,
+                            dry_flag,
+                            clean_hash,
+                            artifact_id,
+                            clean_key,
+                            release_branch,
+                            lease_owner,
+                            lease_expires_iso,
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+                    conn.commit()
+                    return ReleaseReservation(
+                        status=ReleaseReservationStatus.RESERVED,
+                        release_id=release_id,
+                        lease_owner=lease_owner,
+                        release_branch=release_branch,
+                        is_recovery=False,
+                    )
+                except Exception:
+                    conn.rollback()
+                    raise
+        finally:
+            if not self._is_memory:
+                conn.close()
+
+    def _handle_existing_row(
+        self,
+        *,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        now: datetime,
+        now_iso: str,
+        new_release_id: str,
+        new_lease_owner: str,
+        new_lease_expires_iso: str,
+        new_artifact_id: str | None,
+        new_release_branch: str | None = None,
+    ) -> ReleaseReservation:
+        row_status = str(row["status"])
+        existing_release_id = str(row["release_id"])
+        existing_branch = row["release_branch"]
+        effective_branch = (
+            str(existing_branch) if existing_branch else new_release_branch
+        )
+
+        if row_status == "SUCCEEDED":
+            result_json = row["result_json"]
+            if not result_json:
+                raise ReleaseConflictError(
+                    f"Release '{existing_release_id}' succeeded without stored result."
+                )
+            conn.rollback()
+            return ReleaseReservation(
+                status=ReleaseReservationStatus.REPLAY,
+                release_id=existing_release_id,
+                lease_owner=str(row["lease_owner"]),
+                release_branch=effective_branch,
+                is_recovery=False,
+                existing_result=ReleaseExecutionRecord.model_validate_json(
+                    str(result_json)
+                ),
+            )
+
+        if row_status == "IN_PROGRESS":
+            exp_dt = datetime.fromisoformat(str(row["lease_expires_at"]))
+            if now < exp_dt:
+                raise ReleaseConflictError(
+                    f"Concurrent release '{existing_release_id}' already in progress."
+                )
+
+        # Stale IN_PROGRESS lease recovery or retry after FAILED
+        conn.execute(
+            """
+            UPDATE release_executions
+            SET release_id = ?,
+                artifact_id = COALESCE(?, artifact_id),
+                release_branch = COALESCE(release_branch, ?),
+                status = 'IN_PROGRESS',
+                lease_owner = ?,
+                lease_expires_at = ?,
+                result_json = NULL,
+                error_message = NULL,
+                updated_at = ?
+            WHERE release_id = ?
+            """,
+            (
+                new_release_id,
+                new_artifact_id,
+                new_release_branch,
+                new_lease_owner,
+                new_lease_expires_iso,
+                now_iso,
+                existing_release_id,
+            ),
+        )
+        conn.commit()
+        return ReleaseReservation(
+            status=ReleaseReservationStatus.RESERVED,
+            release_id=new_release_id,
+            lease_owner=new_lease_owner,
+            release_branch=effective_branch,
+            is_recovery=True,
+        )
+
+    def complete_release(
+        self,
+        *,
+        release_id: str,
+        lease_owner: str,
+        result: ReleaseExecutionRecord,
+    ) -> None:
+        """Finalize a reserved release execution as SUCCEEDED."""
+        now_iso = datetime.now(UTC).isoformat()
+        result_json = json.dumps(
+            result.model_dump(mode="json"), separators=(",", ":"), ensure_ascii=True
+        )
+        conn = self._connect()
+        try:
+            with self._lock:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cur = conn.execute(
+                        """
+                        UPDATE release_executions
+                        SET status = 'SUCCEEDED',
+                            result_json = ?,
+                            error_message = NULL,
+                            updated_at = ?
+                        WHERE release_id = ?
+                          AND lease_owner = ?
+                          AND status = 'IN_PROGRESS'
+                        """,
+                        (result_json, now_iso, release_id, lease_owner),
+                    )
+                    if cur.rowcount != 1:
+                        raise ReleaseConflictError(
+                            f"Lost release lease for '{release_id}' before completion."
+                        )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+        finally:
+            if not self._is_memory:
+                conn.close()
+
+    def fail_release(
+        self,
+        *,
+        release_id: str,
+        lease_owner: str,
+        error_message: str,
+        failed_record: ReleaseExecutionRecord | None = None,
+    ) -> None:
+        """Mark a reserved release execution as FAILED and persist record JSON."""
+        now_iso = datetime.now(UTC).isoformat()
+        result_json = (
+            json.dumps(
+                failed_record.model_dump(mode="json"),
+                separators=(",", ":"),
+                ensure_ascii=True,
+            )
+            if failed_record is not None
+            else None
+        )
+        conn = self._connect()
+        try:
+            with self._lock:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        """
+                        UPDATE release_executions
+                        SET status = 'FAILED',
+                            result_json = COALESCE(?, result_json),
+                            error_message = ?,
+                            updated_at = ?
+                        WHERE release_id = ? AND lease_owner = ?
+                        """,
+                        (
+                            result_json,
+                            error_message[:500],
+                            now_iso,
+                            release_id,
+                            lease_owner,
+                        ),
+                    )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+        finally:
+            if not self._is_memory:
+                conn.close()
+
+    def get_release_record(self, release_id: str) -> ReleaseExecutionRecord | None:
+        """Load a persisted release record (SUCCEEDED or FAILED) by release_id."""
+        conn = self._connect()
+        try:
+            with self._lock:
+                row = conn.execute(
+                    """
+                    SELECT result_json FROM release_executions
+                    WHERE release_id = ? AND result_json IS NOT NULL
+                    """,
+                    (release_id,),
+                ).fetchone()
+        finally:
+            if not self._is_memory:
+                conn.close()
+        if row is None or not row["result_json"]:
+            return None
+        return ReleaseExecutionRecord.model_validate_json(str(row["result_json"]))
+
+    def list_release_records(self) -> list[ReleaseExecutionRecord]:
+        """List all persisted release records that have stored results."""
+        conn = self._connect()
+        try:
+            with self._lock:
+                rows = conn.execute(
+                    """
+                    SELECT result_json FROM release_executions
+                    WHERE result_json IS NOT NULL
+                    ORDER BY created_at ASC
+                    """
+                ).fetchall()
+        finally:
+            if not self._is_memory:
+                conn.close()
+        return [
+            ReleaseExecutionRecord.model_validate_json(str(r["result_json"]))
+            for r in rows
+        ]

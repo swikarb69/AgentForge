@@ -1,5 +1,8 @@
 """Central registry managing workflow stage definitions, adapters, and DAG ordering."""
 
+from backend.app.approval.artifact_vault import SqliteArtifactVault
+from backend.app.approval.governance_store import SqliteGovernanceStore
+from backend.app.approval.service import ApprovalService
 from backend.app.orchestration.adapters import (
     AutomaticRepairAdapter,
     CodeGenerationAdapter,
@@ -124,8 +127,26 @@ class StageRegistry:
         return order
 
 
-def create_default_stage_registry() -> StageRegistry:
+def create_default_stage_registry(
+    *,
+    artifact_vault: SqliteArtifactVault | None = None,
+    approval_service: ApprovalService | None = None,
+) -> StageRegistry:
     """Factory creating and populating the default 9-stage engineering registry."""
+    vault = artifact_vault or (
+        approval_service.artifact_vault
+        if approval_service is not None
+        else SqliteArtifactVault()
+    )
+    gov_store = (
+        approval_service.governance_store
+        if approval_service is not None
+        else SqliteGovernanceStore(vault=vault)
+    )
+    shared_approval = approval_service or ApprovalService(
+        artifact_vault=vault,
+        governance_store=gov_store,
+    )
     registry = StageRegistry()
 
     # Stage 1: Repository Analysis
@@ -181,7 +202,7 @@ def create_default_stage_registry() -> StageRegistry:
             timeout_seconds=600,
             retry_policy=RetryPolicy(max_attempts=2),
         ),
-        CodeGenerationAdapter(),
+        CodeGenerationAdapter(artifact_vault=vault),
     )
 
     # Stage 5: Execution Verification
@@ -209,7 +230,7 @@ def create_default_stage_registry() -> StageRegistry:
             timeout_seconds=900,
             retry_policy=RetryPolicy(max_attempts=1),
         ),
-        AutomaticRepairAdapter(),
+        AutomaticRepairAdapter(artifact_vault=vault),
     )
 
     # Stage 7: Code Review
@@ -237,7 +258,7 @@ def create_default_stage_registry() -> StageRegistry:
             timeout_seconds=3600,
             retry_policy=RetryPolicy(max_attempts=0),
         ),
-        HumanApprovalAdapter(),
+        HumanApprovalAdapter(service=shared_approval),
     )
 
     # Stage 9: Controlled Release
@@ -251,7 +272,7 @@ def create_default_stage_registry() -> StageRegistry:
             timeout_seconds=300,
             retry_policy=RetryPolicy(max_attempts=1),
         ),
-        ControlledReleaseAdapter(),
+        ControlledReleaseAdapter(service=shared_approval),
     )
 
     return registry

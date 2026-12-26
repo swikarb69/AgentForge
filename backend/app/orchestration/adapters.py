@@ -6,6 +6,12 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from backend.app.approval.artifact_vault import (
+    ArtifactEvidence,
+    ArtifactProvenance,
+    ArtifactType,
+    SqliteArtifactVault,
+)
 from backend.app.approval.identity import UserIdentity
 from backend.app.approval.models import (
     ApprovalRole,
@@ -53,6 +59,105 @@ def _compute_sha256(data: str | bytes) -> str:
     if isinstance(data, str):
         data = data.encode("utf-8")
     return hashlib.sha256(data).hexdigest()
+
+
+def _serialize_model(obj: Any) -> dict[str, Any] | None:
+    """Serialize a Pydantic model or dictionary cleanly for vault evidence."""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "model_dump"):
+        dumped: dict[str, Any] = obj.model_dump(mode="json")
+        return dumped
+    return None
+
+
+def _build_repair_evidence(repair_res: Any) -> dict[str, Any] | None:
+    """Extract structured file_changes/patch_content from a DebuggingSession."""
+    if repair_res is None:
+        return None
+    if isinstance(repair_res, dict) and (
+        "changes" in repair_res or "file_changes" in repair_res
+    ):
+        return repair_res
+
+    attempts = getattr(repair_res, "attempts", []) or []
+    changes_payload: list[dict[str, Any]] = []
+    for attempt in reversed(attempts):
+        proposal = getattr(attempt, "proposal", None)
+        if proposal is None:
+            continue
+        file_changes = getattr(proposal, "file_changes", []) or []
+        if file_changes:
+            for fc in file_changes:
+                if hasattr(fc, "model_dump"):
+                    changes_payload.append(fc.model_dump(mode="json"))
+                elif isinstance(fc, dict):
+                    changes_payload.append(fc)
+            break
+
+    return {
+        "repair_id": getattr(repair_res, "repair_id", None),
+        "changes": changes_payload,
+        "patch_content": getattr(repair_res, "final_patch", None),
+    }
+
+
+def _persist_stage_artifact(
+    vault: SqliteArtifactVault,
+    stage_input: StageInput,
+    *,
+    patch_content: str,
+    artifact_type: ArtifactType,
+    source_stage: str,
+    parent_artifact_id: str | None = None,
+    provider_type: str | None = None,
+) -> tuple[str, int, str]:
+    """Store verified generation or repair patch and evidence in ArtifactVault."""
+    plan = stage_input.context.shared_data.get("implementation_plan")
+    gen_res = stage_input.context.shared_data.get("generation_result")
+    rep_ev = stage_input.context.shared_data.get("repair_evidence") or (
+        _build_repair_evidence(stage_input.context.shared_data.get("repair_result"))
+        if artifact_type == ArtifactType.REPAIRED_PATCH
+        else None
+    )
+    authorized: list[str] = []
+    if plan is not None:
+        for attr in ("files_to_modify", "files_to_create"):
+            for item in getattr(plan, attr, []) or []:
+                p = getattr(item, "path", None)
+                if p:
+                    authorized.append(str(p))
+
+    evidence = ArtifactEvidence(
+        plan=_serialize_model(plan),
+        generation_result=_serialize_model(gen_res),
+        repair_result=rep_ev,
+        authorized_files=authorized,
+        plan_id=stage_input.context.artifacts.implementation_plan_id,
+        plan_hash=stage_input.context.artifacts.implementation_plan_hash,
+        generation_id=stage_input.context.artifacts.generation_id,
+        repair_id=stage_input.context.artifacts.repair_id,
+    )
+    provenance = ArtifactProvenance(
+        source_stage=source_stage,
+        created_by="system-orchestrator",
+        workflow_id=stage_input.workflow_id,
+        parent_artifact_id=parent_artifact_id,
+        provider_type=provider_type,
+    )
+    stored = vault.store_patch_artifact(
+        repository_id=stage_input.context.repository_id,
+        candidate_id=f"rc-{stage_input.workflow_id[:8]}",
+        patch_content=patch_content,
+        artifact_type=artifact_type,
+        evidence=evidence,
+        provenance=provenance,
+        owner_id="operator",
+        allowed_readers=["release_operator", "approver", "approver_1"],
+    )
+    return stored.artifact_id, stored.artifact_version, stored.evidence_digest
 
 
 def _resolve_active_patch(context: WorkflowContext) -> str:
@@ -121,6 +226,7 @@ async def _resolve_actor(
     actor_id: str,
     default_role: ApprovalRole,
     display_name: str,
+    repository_id: str | None = None,
 ) -> UserIdentity:
     """Safely resolve actor from identity provider or fallback to mock user."""
     actor: UserIdentity | None = None
@@ -136,11 +242,17 @@ async def _resolve_actor(
         except Exception:
             logger.debug("Failed resolving identity for '%s', using fallback", actor_id)
     if not actor:
+        repo_perms = (
+            {repository_id: ["read", "write", "approve", "release"]}
+            if repository_id
+            else {}
+        )
         actor = UserIdentity(
             actor_id=actor_id,
             username=actor_id,
             display_name=display_name,
             roles=[default_role, ApprovalRole.ADMIN],
+            repository_permissions=repo_perms,
         )
     return actor
 
@@ -314,8 +426,13 @@ class ImplementationPlanningAdapter(WorkflowStageAdapter):
 class CodeGenerationAdapter(WorkflowStageAdapter):
     """Adapter invoking Sprint 4 Code Generation and patch validation engine."""
 
-    def __init__(self, service: GenerationService | None = None) -> None:
+    def __init__(
+        self,
+        service: GenerationService | None = None,
+        artifact_vault: SqliteArtifactVault | None = None,
+    ) -> None:
         self.service = service or GenerationService()
+        self.artifact_vault = artifact_vault
 
     async def execute(self, stage_input: StageInput) -> StageOutput:
         """Synthesize source changes and build validated unified patch."""
@@ -350,6 +467,19 @@ class CodeGenerationAdapter(WorkflowStageAdapter):
             stage_input.context.artifacts.generation_patch_hash = digest
             stage_input.context.shared_data["generation_result"] = gen_result
             stage_input.context.shared_data["active_patch"] = gen_result.patch_content
+
+            if self.artifact_vault is not None and gen_result.patch_content.strip():
+                art_id, art_ver, ev_digest = _persist_stage_artifact(
+                    self.artifact_vault,
+                    stage_input,
+                    patch_content=gen_result.patch_content,
+                    artifact_type=ArtifactType.GENERATED_PATCH,
+                    source_stage="code_generation",
+                    provider_type=gen_result.provider_type,
+                )
+                stage_input.context.artifacts.active_artifact_id = art_id
+                stage_input.context.artifacts.active_artifact_version = art_ver
+                stage_input.context.artifacts.active_evidence_digest = ev_digest
 
             summary = {
                 "generation_id": gen_result.generation_id,
@@ -450,8 +580,13 @@ class ExecutionVerificationAdapter(WorkflowStageAdapter):
 class AutomaticRepairAdapter(WorkflowStageAdapter):
     """Adapter invoking Sprint 6 Automatic Debugging and Repair loop."""
 
-    def __init__(self, service: DebuggingService | None = None) -> None:
+    def __init__(
+        self,
+        service: DebuggingService | None = None,
+        artifact_vault: SqliteArtifactVault | None = None,
+    ) -> None:
         self.service = service or DebuggingService()
+        self.artifact_vault = artifact_vault
 
     async def execute(self, stage_input: StageInput) -> StageOutput:
         """Diagnose root cause and execute bounded repair if verification failed."""
@@ -512,6 +647,22 @@ class AutomaticRepairAdapter(WorkflowStageAdapter):
                 patch_hash = _compute_sha256(repair_res.final_patch)
                 stage_input.context.artifacts.repair_patch_hash = patch_hash
                 stage_input.context.shared_data["active_patch"] = repair_res.final_patch
+                repair_evidence = _build_repair_evidence(repair_res)
+                stage_input.context.shared_data["repair_evidence"] = repair_evidence
+                if self.artifact_vault is not None:
+                    art_id, art_ver, ev_digest = _persist_stage_artifact(
+                        self.artifact_vault,
+                        stage_input,
+                        patch_content=repair_res.final_patch,
+                        artifact_type=ArtifactType.REPAIRED_PATCH,
+                        source_stage="automatic_repair",
+                        parent_artifact_id=(
+                            stage_input.context.artifacts.active_artifact_id
+                        ),
+                    )
+                    stage_input.context.artifacts.active_artifact_id = art_id
+                    stage_input.context.artifacts.active_artifact_version = art_ver
+                    stage_input.context.artifacts.active_evidence_digest = ev_digest
                 try:
                     rep_dir = Path("agentforge-artifacts/repair")
                     rep_dir.mkdir(parents=True, exist_ok=True)
@@ -658,6 +809,50 @@ class HumanApprovalAdapter(WorkflowStageAdapter):
             approval_id = stage_input.context.artifacts.approval_id
 
             if not approval_id:
+                # Ensure active validated patch is stored in the trusted vault
+                active_patch = _resolve_active_patch(stage_input.context)
+                is_repaired = bool(
+                    stage_input.context.artifacts.repair_patch_hash
+                    and active_patch
+                    and _compute_sha256(active_patch)
+                    == stage_input.context.artifacts.repair_patch_hash
+                )
+                art_id = stage_input.context.artifacts.active_artifact_id
+                art_ver = stage_input.context.artifacts.active_artifact_version
+                ev_digest = stage_input.context.artifacts.active_evidence_digest
+
+                if (
+                    active_patch
+                    and getattr(self.service, "artifact_vault", None) is not None
+                ):
+                    # Ensure artifact exists inside this ApprovalService's vault
+                    vault = self.service.artifact_vault
+                    stored_in_vault = False
+                    if art_id is not None:
+                        try:
+                            vault.get_artifact(
+                                repository_id=stage_input.context.repository_id,
+                                artifact_id=art_id,
+                            )
+                            stored_in_vault = True
+                        except Exception:
+                            stored_in_vault = False
+                    if not stored_in_vault:
+                        art_id, art_ver, ev_digest = _persist_stage_artifact(
+                            vault,
+                            stage_input,
+                            patch_content=active_patch,
+                            artifact_type=(
+                                ArtifactType.REPAIRED_PATCH
+                                if is_repaired
+                                else ArtifactType.GENERATED_PATCH
+                            ),
+                            source_stage="human_approval_binding",
+                        )
+                        stage_input.context.artifacts.active_artifact_id = art_id
+                        stage_input.context.artifacts.active_artifact_version = art_ver
+                        stage_input.context.artifacts.active_evidence_digest = ev_digest
+
                 # Create fresh approval request
                 patch_hash = stage_input.context.get_effective_patch_hash() or (
                     "0" * 64
@@ -673,6 +868,9 @@ class HumanApprovalAdapter(WorkflowStageAdapter):
                     plan_id=stage_input.context.artifacts.implementation_plan_id,
                     plan_hash=(stage_input.context.artifacts.implementation_plan_hash),
                     target_branch=stage_input.target_branch,
+                    artifact_id=art_id,
+                    artifact_version=art_ver,
+                    evidence_digest=ev_digest,
                 )
 
                 actor = await _resolve_actor(
@@ -680,6 +878,7 @@ class HumanApprovalAdapter(WorkflowStageAdapter):
                     actor_id="operator",
                     default_role=ApprovalRole.REQUESTER,
                     display_name="Operator",
+                    repository_id=stage_input.context.repository_id,
                 )
 
                 appr_req = self.service.create_approval_request(
@@ -774,20 +973,26 @@ class ControlledReleaseAdapter(WorkflowStageAdapter):
                 and Path(stage_input.repository_path).is_dir()
                 else None
             )
+            plan_obj = stage_input.context.shared_data.get("implementation_plan")
+            gen_obj = stage_input.context.shared_data.get("generation_result")
+            ver_obj = stage_input.context.shared_data.get("verification_report")
+            rev_obj = stage_input.context.shared_data.get("review_report")
+            rep_session = stage_input.context.shared_data.get("repair_result")
+            rep_ev = stage_input.context.shared_data.get("repair_evidence") or (
+                _build_repair_evidence(rep_session) if rep_session is not None else None
+            )
             readiness = self.service.evaluate_readiness(
                 approval_id,
                 repository_path=repo_path_to_check,
-                plan=stage_input.context.shared_data.get("implementation_plan"),
-                generation_result=stage_input.context.shared_data.get(
-                    "generation_result"
-                ),
-                verification_report=stage_input.context.shared_data.get(
-                    "verification_report"
-                ),
-                review_report=stage_input.context.shared_data.get("review_report"),
-                repair_session=stage_input.context.shared_data.get("repair_result"),
+                plan=plan_obj,
+                generation_result=gen_obj,
+                verification_report=ver_obj,
+                review_report=rev_obj,
+                repair_session=rep_session,
                 current_patch_hash=stage_input.context.get_effective_patch_hash(),
                 current_review_hash=stage_input.context.artifacts.review_hash,
+                patch_content=active_patch or None,
+                repair_result=rep_ev,
             )
             if not readiness.is_release_ready:
                 return StageOutput(
@@ -804,16 +1009,24 @@ class ControlledReleaseAdapter(WorkflowStageAdapter):
                 actor_id="release_operator",
                 default_role=ApprovalRole.RELEASE_OPERATOR,
                 display_name="Release Operator",
+                repository_id=stage_input.context.repository_id,
             )
 
             rec = await self.service.execute_release(
                 actor=actor,
                 approval_id=approval_id,
                 dry_run=stage_input.configuration.dry_run,
-                patch_content=active_patch or "# empty release patch",
+                patch_content=active_patch or None,
                 commit_message=(
                     f"Release candidate for issue {stage_input.issue_reference}"
                 ),
+                repository_path=repo_path_to_check,
+                plan=plan_obj,
+                generation_result=gen_obj,
+                verification_report=ver_obj,
+                review_report=rev_obj,
+                repair_session=rep_session,
+                repair_result=rep_ev,
             )
 
             stage_input.context.artifacts.release_id = rec.release_id

@@ -320,3 +320,56 @@ class AuthorizationEngine:
                 if "lacks release permission" in v:
                     raise RepositoryPermissionError(v)
             raise UnauthorizedApproverError(decision.reason)
+
+    def check_can_read_repository(
+        self, actor: UserIdentity, repository_id: str
+    ) -> AuthorizationDecision:
+        """Verify actor holds explicit read permission (or system ADMIN) for a repo."""
+        if not actor.is_authenticated:
+            return AuthorizationDecision(
+                allowed=False,
+                reason="Actor identity is not authenticated",
+                violations=["Unauthenticated actor"],
+            )
+
+        clean_repo = (repository_id or "").strip()
+        if not clean_repo:
+            return AuthorizationDecision(
+                allowed=False,
+                reason="Repository identifier is required for read authorization",
+                violations=["Missing repository identifier"],
+            )
+
+        if ApprovalRole.ADMIN in actor.roles:
+            return AuthorizationDecision(
+                allowed=True,
+                reason=(
+                    f"System administrator '{actor.actor_id}' authorized to read "
+                    f"repository '{clean_repo}'"
+                ),
+            )
+
+        if actor.has_repo_permission(clean_repo, RepositoryPermission.READ):
+            return AuthorizationDecision(
+                allowed=True,
+                reason=(
+                    f"Actor '{actor.actor_id}' authorized to read repository "
+                    f"'{clean_repo}'"
+                ),
+            )
+
+        msg = (
+            f"Actor '{actor.actor_id}' lacks read permission for repository "
+            f"'{clean_repo}'."
+        )
+        return AuthorizationDecision(allowed=False, reason=msg, violations=[msg])
+
+    def enforce_can_read_repository(
+        self, actor: UserIdentity, repository_id: str
+    ) -> None:
+        """Raise authorization error if actor cannot read repository data."""
+        decision = self.check_can_read_repository(actor, repository_id)
+        if not decision.allowed:
+            if not actor.is_authenticated:
+                raise IdentityVerificationError(decision.reason)
+            raise RepositoryPermissionError(decision.reason)

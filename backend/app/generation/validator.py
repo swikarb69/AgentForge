@@ -1,10 +1,14 @@
 """Patch and change validator for generated code proposals."""
 
 import ast
-import fnmatch
 from pathlib import Path
 
 from backend.app.core.config import settings
+from backend.app.core.paths import (
+    PathValidationError,
+    is_protected_path,
+    validate_repo_relative_path,
+)
 from backend.app.generation.models import (
     GeneratedFileChange,
     GenerationStatus,
@@ -31,39 +35,12 @@ class PatchValidator:
         )
 
     def _normalize_path(self, path: str | Path) -> str:
-        """Normalize repository-relative path to forward slashes."""
-        return str(path).strip().replace("\\", "/").lstrip("/")
+        """Normalize repository-relative separators while preserving leading roots."""
+        return str(path).strip().replace("\\", "/")
 
     def _is_protected(self, norm_path: str | Path) -> bool:
         """Check if relative path matches any protected path pattern."""
-        lower_path = str(norm_path).strip().replace("\\", "/").lstrip("/").lower()
-        if not lower_path:
-            return False
-        parts = lower_path.split("/")
-        file_name = parts[-1]
-
-        for prot in self.protected_paths:
-            prot_clean = str(prot).strip().replace("\\", "/").lstrip("/").lower()
-            if not prot_clean:
-                continue
-
-            if "/" in prot_clean:
-                if fnmatch.fnmatch(lower_path, prot_clean):
-                    return True
-                if any(
-                    fnmatch.fnmatch("/".join(parts[i:]), prot_clean)
-                    for i in range(len(parts))
-                ):
-                    return True
-            else:
-                if fnmatch.fnmatch(file_name, prot_clean):
-                    return True
-                if any(fnmatch.fnmatch(part, prot_clean) for part in parts):
-                    return True
-                if fnmatch.fnmatch(lower_path, prot_clean):
-                    return True
-
-        return False
+        return is_protected_path(norm_path, protected_paths=self.protected_paths)
 
     def validate(
         self,
@@ -85,32 +62,22 @@ class PatchValidator:
             warnings.append("No file changes were proposed in generation.")
 
         for change in changes:
-            norm_path = self._normalize_path(change.path)
-            files_checked.append(norm_path)
+            raw_path = str(change.path)
+            files_checked.append(self._normalize_path(raw_path))
 
-            # 1. Path Safety Checks
-            if ":" in norm_path:
-                msg = f"Drive-qualified path prohibited: '{norm_path}'"
-                path_safety_findings.append(msg)
-                errors.append(msg)
-
-            if ".." in norm_path.split("/"):
-                msg = f"Path traversal ('..') prohibited: '{norm_path}'"
-                path_safety_findings.append(msg)
-                errors.append(msg)
-
-            if self._is_protected(norm_path):
-                msg = f"Change proposed for protected path: '{norm_path}'"
-                path_safety_findings.append(msg)
-                errors.append(msg)
-
-            target_abs = (repo_root / norm_path).resolve()
+            # 1. Canonical Path & Protection Safety Checks
             try:
-                target_abs.relative_to(repo_root)
-            except ValueError:
-                msg = f"Path escapes repository boundary: '{norm_path}'"
+                norm_path = validate_repo_relative_path(
+                    raw_path,
+                    repo_root=repo_root,
+                    protected_paths=self.protected_paths,
+                )
+                files_checked[-1] = norm_path
+            except PathValidationError as err:
+                msg = str(err)
                 path_safety_findings.append(msg)
                 errors.append(msg)
+                norm_path = self._normalize_path(raw_path)
 
             # 2. Plan Authorization Check
             if norm_path not in authorized_files:

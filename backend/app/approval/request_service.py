@@ -1,11 +1,16 @@
 """Service for creating, querying, and managing approval requests."""
 
-from typing import Any
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from backend.app.approval.audit import AuditTrailStore
 from backend.app.approval.authorization import AuthorizationEngine
-from backend.app.approval.exceptions import ApprovalNotFoundError
+from backend.app.approval.exceptions import (
+    ApprovalNotFoundError,
+    ArtifactMismatchError,
+)
 from backend.app.approval.expiration import ExpirationManager
 from backend.app.approval.identity import UserIdentity
 from backend.app.approval.models import (
@@ -18,6 +23,9 @@ from backend.app.approval.models import (
 from backend.app.approval.policies import policy_for_risk_level
 from backend.app.approval.state_machine import ApprovalStateMachine
 
+if TYPE_CHECKING:
+    from backend.app.approval.governance_store import SqliteGovernanceStore
+
 
 class ApprovalRequestService:
     """Manages the creation, retrieval, and lifecycle queries of approval requests."""
@@ -28,9 +36,13 @@ class ApprovalRequestService:
         audit_store: AuditTrailStore | None = None,
         state_machine: ApprovalStateMachine | None = None,
         expiration_manager: ExpirationManager | None = None,
+        governance_store: SqliteGovernanceStore | None = None,
     ) -> None:
+        self.governance_store = governance_store
         self.auth_engine = auth_engine or AuthorizationEngine()
-        self.audit_store = audit_store or AuditTrailStore()
+        self.audit_store = audit_store or AuditTrailStore(
+            governance_store=governance_store
+        )
         self.state_machine = state_machine or ApprovalStateMachine()
         self.expiration_manager = expiration_manager or ExpirationManager(
             state_machine=self.state_machine, audit_store=self.audit_store
@@ -114,19 +126,39 @@ class ApprovalRequestService:
         )
 
         # 5. Persist
-        self._requests[approval_id] = request
+        self.persist_request(request)
         return request
 
+    def persist_request(self, request: ApprovalRequest) -> None:
+        """Persist updated approval request state in memory and SQLite store."""
+        if not request.verify_binding_seal():
+            raise ArtifactMismatchError(
+                f"Cannot persist '{request.approval_id}': binding seal invalid."
+            )
+        self._requests[request.approval_id] = request
+        if self.governance_store is not None:
+            self.governance_store.save_request(request)
+
     def get_request(self, approval_id: str) -> ApprovalRequest:
-        """Fetch request by ID, performing on-read expiration check."""
+        """Fetch request by ID, verifying binding integrity and expiration."""
         request = self._requests.get(approval_id)
+        if request is None and self.governance_store is not None:
+            request = self.governance_store.get_request(approval_id)
+            if request is not None:
+                self._requests[approval_id] = request
         if not request:
             raise ApprovalNotFoundError(
                 f"Approval request '{approval_id}' was not found."
             )
 
+        if not request.verify_binding_seal():
+            raise ArtifactMismatchError(
+                f"Artifact binding integrity seal check failed for '{approval_id}'."
+            )
+
         # Check and apply expiration if deadline has passed
-        self.expiration_manager.check_and_expire(request)
+        if self.expiration_manager.check_and_expire(request):
+            self.persist_request(request)
         return request
 
     def list_requests(
@@ -136,9 +168,17 @@ class ApprovalRequestService:
         requested_by: str | None = None,
     ) -> list[ApprovalRequest]:
         """List requests matching optional filter criteria."""
+        if self.governance_store is not None:
+            source_requests = self.governance_store.list_requests()
+            for persisted in source_requests:
+                self._requests.setdefault(persisted.approval_id, persisted)
+        else:
+            source_requests = list(self._requests.values())
+
         results: list[ApprovalRequest] = []
-        for req in self._requests.values():
-            self.expiration_manager.check_and_expire(req)
+        for req in source_requests:
+            if self.expiration_manager.check_and_expire(req):
+                self.persist_request(req)
             if repository_id and req.repository_id != repository_id:
                 continue
             if status and req.status != status:

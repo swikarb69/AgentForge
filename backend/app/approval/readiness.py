@@ -1,6 +1,6 @@
 """Release readiness evaluation engine and artifact validation."""
 
-import fnmatch
+import hmac
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -8,50 +8,182 @@ from typing import Any
 
 from pydantic import BaseModel, Field, computed_field
 
+from backend.app.approval.artifact_vault import (
+    ArtifactType,
+    SqliteArtifactVault,
+    StoredArtifact,
+)
+from backend.app.approval.exceptions import (
+    ArtifactMismatchError,
+    ArtifactVaultError,
+)
+from backend.app.approval.identity import UserIdentity
+from backend.app.approval.integrity import (
+    compute_patch_sha256,
+    verify_patch_integrity,
+)
 from backend.app.approval.models import (
     ApprovalRequest,
     ApprovalStatus,
 )
 from backend.app.approval.policies import ApprovalPolicyEvaluator
-from backend.app.core.config import settings
+from backend.app.core.diff import DiffParseError, parse_unified_diff
+from backend.app.core.paths import PathValidationError, validate_repo_relative_path
+from backend.app.planning.models import ChangeType
 
 
-def _is_protected_path(
-    path: str | Path, protected_patterns: list[str] | None = None
-) -> bool:
-    """Check if path matches protected path pattern using case-insensitive fnmatch."""
-    patterns = (
-        protected_patterns
-        if protected_patterns is not None
-        else list(settings.PROTECTED_PATHS)
-    )
-    lower_path = str(path).strip().replace("\\", "/").lstrip("/").lower()
-    if not lower_path:
-        return False
-    parts = lower_path.split("/")
-    file_name = parts[-1]
+def _extract_authorized_plan_files(
+    plan: Any,
+    *,
+    repo_root: Path | None = None,
+) -> tuple[set[str], set[str], list[str]]:
+    """Extract canonical authorized file paths from a trusted ImplementationPlan.
 
-    for protected in patterns:
-        prot_clean = str(protected).strip().replace("\\", "/").lstrip("/").lower()
-        if not prot_clean:
-            continue
-        if "/" in prot_clean:
-            if fnmatch.fnmatch(lower_path, prot_clean):
-                return True
-            if any(
-                fnmatch.fnmatch("/".join(parts[i:]), prot_clean)
-                for i in range(len(parts))
-            ):
-                return True
+    Returns ``(authorized_modify_or_create_paths, authorized_delete_paths, errors)``.
+    """
+    authorized: set[str] = set()
+    authorized_deletes: set[str] = set()
+    errors: list[str] = []
+
+    def _collect_item_path(item: Any) -> str | None:
+        if isinstance(item, str):
+            return item
+        if isinstance(item, dict):
+            val = item.get("path") or item.get("file_path")
+            return str(val) if val is not None else None
+        if hasattr(item, "path"):
+            return str(item.path)
+        if hasattr(item, "file_path"):
+            return str(item.file_path)
+        return None
+
+    def _add_path(raw_path: str | None, *, target_set: set[str]) -> None:
+        if not raw_path:
+            return
+        try:
+            canon = validate_repo_relative_path(raw_path, repo_root=repo_root)
+            target_set.add(canon)
+        except PathValidationError as err:
+            errors.append(f"Plan contains unsafe path '{raw_path}': {err}")
+
+    if isinstance(plan, dict):
+        files_to_modify = plan.get("files_to_modify") or []
+        files_to_create = plan.get("files_to_create") or []
+        files_to_delete = plan.get("files_to_delete") or []
+        test_plan = plan.get("test_plan") or {}
+        tasks = plan.get("tasks") or []
+        extra_auth = plan.get("authorized_files") or []
+        extra_target = plan.get("target_files") or []
+    else:
+        files_to_modify = getattr(plan, "files_to_modify", []) or []
+        files_to_create = getattr(plan, "files_to_create", []) or []
+        files_to_delete = getattr(plan, "files_to_delete", []) or []
+        test_plan = getattr(plan, "test_plan", None)
+        tasks = getattr(plan, "tasks", []) or []
+        extra_auth = getattr(plan, "authorized_files", []) or []
+        extra_target = getattr(plan, "target_files", []) or []
+
+    for fc in files_to_modify:
+        _add_path(_collect_item_path(fc), target_set=authorized)
+    for fc in files_to_create:
+        _add_path(_collect_item_path(fc), target_set=authorized)
+    for fc in files_to_delete:
+        _add_path(_collect_item_path(fc), target_set=authorized_deletes)
+
+    if isinstance(test_plan, dict):
+        for tf in test_plan.get("tests_to_modify") or []:
+            _add_path(str(tf), target_set=authorized)
+        for tf in test_plan.get("tests_to_add") or []:
+            _add_path(str(tf), target_set=authorized)
+    elif test_plan is not None:
+        for tf in getattr(test_plan, "tests_to_modify", []) or []:
+            _add_path(str(tf), target_set=authorized)
+        for tf in getattr(test_plan, "tests_to_add", []) or []:
+            _add_path(str(tf), target_set=authorized)
+
+    for task in tasks:
+        tf_list = (
+            task.get("target_files", [])
+            if isinstance(task, dict)
+            else getattr(task, "target_files", [])
+        ) or []
+        for tf in tf_list:
+            _add_path(str(tf), target_set=authorized)
+
+    for tf in extra_auth:
+        _add_path(str(tf), target_set=authorized)
+    for tf in extra_target:
+        _add_path(str(tf), target_set=authorized)
+
+    return authorized, authorized_deletes, errors
+
+
+def _extract_evidence_changes(
+    evidence_obj: Any,
+    *,
+    repo_root: Path | None = None,
+) -> tuple[list[tuple[str, ChangeType]], list[str]]:
+    """Extract canonical ``(path, change_type)`` records from trusted evidence."""
+    raw_changes: Any = None
+    if isinstance(evidence_obj, dict):
+        if "file_changes" in evidence_obj:
+            raw_changes = evidence_obj["file_changes"]
+        elif "changes" in evidence_obj:
+            raw_changes = evidence_obj["changes"]
+    elif hasattr(evidence_obj, "file_changes"):
+        raw_changes = evidence_obj.file_changes
+    elif hasattr(evidence_obj, "changes"):
+        raw_changes = evidence_obj.changes
+    elif isinstance(evidence_obj, list):
+        raw_changes = evidence_obj
+
+    if not isinstance(raw_changes, list) or len(raw_changes) == 0:
+        return [], [
+            "Malformed or empty change evidence: expected a non-empty list of changes."
+        ]
+
+    records: list[tuple[str, ChangeType]] = []
+    errors: list[str] = []
+
+    for item in raw_changes:
+        if isinstance(item, dict):
+            raw_path = item.get("path") or item.get("file_path")
+            raw_type = item.get("change_type")
+        elif hasattr(item, "path") or hasattr(item, "file_path"):
+            raw_path = getattr(item, "path", None) or getattr(item, "file_path", None)
+            raw_type = getattr(item, "change_type", None)
+        elif isinstance(item, str):
+            raw_path = item
+            raw_type = None
         else:
-            if fnmatch.fnmatch(file_name, prot_clean):
-                return True
-            if any(fnmatch.fnmatch(part, prot_clean) for part in parts):
-                return True
-            if fnmatch.fnmatch(lower_path, prot_clean):
-                return True
+            errors.append(f"Malformed change record: {type(item).__name__}")
+            continue
 
-    return False
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            errors.append("Malformed change record: missing valid file path.")
+            continue
+
+        try:
+            canon = validate_repo_relative_path(raw_path, repo_root=repo_root)
+        except PathValidationError as err:
+            errors.append(str(err))
+            continue
+
+        ctype = ChangeType.MODIFY
+        if raw_type is not None:
+            raw_type_str = (
+                str(raw_type.value if hasattr(raw_type, "value") else raw_type)
+                .strip()
+                .lower()
+            )
+            if raw_type_str == ChangeType.CREATE.value:
+                ctype = ChangeType.CREATE
+            elif raw_type_str == ChangeType.DELETE.value:
+                ctype = ChangeType.DELETE
+
+        records.append((canon, ctype))
+
+    return records, errors
 
 
 class ReadinessStatus(StrEnum):
@@ -124,8 +256,13 @@ class ReleaseReadinessReport(BaseModel):
 class ReleaseReadinessEngine:
     """Validates upstream artifacts, security reviews, and approvals."""
 
-    def __init__(self, policy_evaluator: ApprovalPolicyEvaluator | None = None) -> None:
+    def __init__(
+        self,
+        policy_evaluator: ApprovalPolicyEvaluator | None = None,
+        artifact_vault: SqliteArtifactVault | None = None,
+    ) -> None:
         self.policy_evaluator = policy_evaluator or ApprovalPolicyEvaluator()
+        self.artifact_vault = artifact_vault
 
     def evaluate(
         self,
@@ -138,6 +275,10 @@ class ReleaseReadinessEngine:
         repair_session: Any = None,
         current_patch_hash: str | None = None,
         current_review_hash: str | None = None,
+        patch_content: str | None = None,
+        repair_result: Any = None,
+        artifact_vault: SqliteArtifactVault | None = None,
+        actor: UserIdentity | None = None,
     ) -> ReleaseReadinessReport:
         """Execute all 13 readiness verification checks and generate report."""
         checks: list[ReadinessCheck] = []
@@ -148,6 +289,73 @@ class ReleaseReadinessEngine:
 
         binding = request.artifact_binding
         policy = request.approval_policy
+        active_vault = artifact_vault or self.artifact_vault
+
+        repo_root: Path | None = None
+        if repository_path is not None:
+            candidate_root = Path(repository_path)
+            if candidate_root.exists() and candidate_root.is_dir():
+                repo_root = candidate_root.resolve()
+
+        # Resolve trusted server-side vault artifact when available
+        stored_artifact: StoredArtifact | None = None
+        vault_error: str | None = None
+        effective_patch_content = patch_content
+        effective_plan = plan
+        effective_generation_result = generation_result
+        effective_repair_result = repair_result
+
+        if active_vault is not None and (
+            binding.artifact_id is not None or effective_patch_content is None
+        ):
+            try:
+                stored_artifact = active_vault.get_artifact(
+                    repository_id=request.repository_id,
+                    artifact_id=binding.artifact_id,
+                    candidate_id=(
+                        request.release_candidate_id
+                        if binding.artifact_id is None
+                        else None
+                    ),
+                    artifact_version=(
+                        binding.artifact_version
+                        if binding.artifact_id is None
+                        else None
+                    ),
+                    expected_patch_hash=binding.patch_hash,
+                    actor=actor,
+                )
+            except (ArtifactVaultError, ArtifactMismatchError) as err:
+                if binding.artifact_id is not None or effective_patch_content is None:
+                    vault_error = str(err)
+
+        if stored_artifact is not None:
+            if binding.evidence_digest is not None and not hmac.compare_digest(
+                stored_artifact.evidence_digest, binding.evidence_digest
+            ):
+                vault_error = (
+                    "Vault artifact evidence_digest does not match approved binding."
+                )
+            if effective_patch_content is None:
+                effective_patch_content = stored_artifact.patch_content
+            elif effective_patch_content != stored_artifact.patch_content:
+                vault_error = (
+                    "Supplied patch_content differs byte-for-byte from stored "
+                    "server-side vault artifact."
+                )
+
+            if effective_plan is None and stored_artifact.evidence.plan is not None:
+                effective_plan = stored_artifact.evidence.plan
+            if (
+                effective_repair_result is None
+                and stored_artifact.evidence.repair_result is not None
+            ):
+                effective_repair_result = stored_artifact.evidence.repair_result
+            if (
+                effective_generation_result is None
+                and stored_artifact.evidence.generation_result is not None
+            ):
+                effective_generation_result = stored_artifact.evidence.generation_result
 
         # Check 1: Valid repository reference
         repo_valid = bool(request.repository_id and request.repository_id.strip())
@@ -198,8 +406,13 @@ class ReleaseReadinessEngine:
             passed_names.append("issue_context")
 
         # Check 3: Implementation plan verification
-        if plan is not None:
-            plan_id = getattr(plan, "plan_id", None) or getattr(plan, "id", None)
+        if effective_plan is not None:
+            plan_id = (
+                effective_plan.get("plan_id") or effective_plan.get("id")
+                if isinstance(effective_plan, dict)
+                else getattr(effective_plan, "plan_id", None)
+                or getattr(effective_plan, "id", None)
+            )
             if plan_id and binding.plan_id and plan_id != binding.plan_id:
                 msg = f"Plan ID mismatch: '{plan_id}' != '{binding.plan_id}'."
                 checks.append(
@@ -240,10 +453,19 @@ class ReleaseReadinessEngine:
 
         # Check 4: Generation and patch validation
         gen_ok = True
-        if generation_result is not None:
-            val = getattr(generation_result, "validation", None)
-            val_valid = getattr(val, "valid", True) if val else True
-            gen_status = getattr(generation_result, "status", "success")
+        if effective_generation_result is not None:
+            if isinstance(effective_generation_result, dict):
+                val = effective_generation_result.get("validation")
+                val_valid = val.get("valid", True) if isinstance(val, dict) else True
+                gen_status = str(
+                    effective_generation_result.get("status", "success")
+                ).lower()
+            else:
+                val = getattr(effective_generation_result, "validation", None)
+                val_valid = getattr(val, "valid", True) if val else True
+                gen_status = str(
+                    getattr(effective_generation_result, "status", "success")
+                ).lower()
             if not val_valid or gen_status in ("failed", "error"):
                 gen_ok = False
                 msg = "Code generation artifacts or patch validation failed."
@@ -389,27 +611,30 @@ class ReleaseReadinessEngine:
             )
             passed_names.append("critical_findings_check")
 
-        # Check 9: Required human approvals present
+        # Check 9: Required human approvals present & cryptographically bound
         pol_eval = self.policy_evaluator.evaluate(request)
         obtained_approvals = pol_eval.approved_count
         required_approvals = policy.minimum_approvers
-        if obtained_approvals >= required_approvals and not pol_eval.is_rejected:
+        if pol_eval.is_approved and obtained_approvals >= required_approvals:
             checks.append(
                 ReadinessCheck(
                     check_name="human_approvals_count",
                     passed=True,
                     details=(
                         f"Obtained {obtained_approvals}/{required_approvals} "
-                        "required human approval(s)."
+                        "cryptographically bound human approval(s)."
                     ),
                 )
             )
             passed_names.append("human_approvals_count")
         else:
+            reason_suffix = (
+                f" ({'; '.join(pol_eval.violations)})" if pol_eval.violations else ""
+            )
             msg = (
-                f"Insufficient human approvals: "
+                f"Insufficient valid human approvals: "
                 f"{obtained_approvals}/{required_approvals} "
-                "obtained from authorized roles."
+                f"obtained from authorized roles{reason_suffix}."
             )
             checks.append(
                 ReadinessCheck(
@@ -442,12 +667,14 @@ class ReleaseReadinessEngine:
             failed_names.append("approval_status_valid")
             blockers.append(msg)
 
-        # Check 11: Artifact hashes match
+        # Check 11: Artifact hashes & binding seal match exact UTF-8 bytes
         hash_ok = True
-        eff_patch_hash = current_patch_hash or binding.patch_hash
-        if eff_patch_hash.strip().lower() != binding.patch_hash.strip().lower():
+        if not request.verify_binding_seal():
             hash_ok = False
-            msg = "Current patch hash does not match bound approval patch hash."
+            msg = (
+                "Approval request artifact_binding integrity seal is invalid or "
+                "was modified after binding."
+            )
             checks.append(
                 ReadinessCheck(
                     check_name="artifact_hash_match", passed=False, details=msg
@@ -455,10 +682,75 @@ class ReleaseReadinessEngine:
             )
             failed_names.append("artifact_hash_match")
             blockers.append(msg)
+        elif vault_error is not None:
+            hash_ok = False
+            checks.append(
+                ReadinessCheck(
+                    check_name="artifact_hash_match", passed=False, details=vault_error
+                )
+            )
+            failed_names.append("artifact_hash_match")
+            blockers.append(vault_error)
+        elif effective_patch_content is None:
+            hash_ok = False
+            if current_patch_hash is not None and not hmac.compare_digest(
+                current_patch_hash.strip().lower(),
+                str(binding.patch_hash).strip().lower(),
+            ):
+                msg = (
+                    "Current patch hash does not match bound approval patch hash, "
+                    "and actual patch content is missing."
+                )
+            else:
+                msg = (
+                    "Missing patch content: cannot cryptographically verify patch "
+                    "integrity against bound approval patch hash."
+                )
+            checks.append(
+                ReadinessCheck(
+                    check_name="artifact_hash_match", passed=False, details=msg
+                )
+            )
+            failed_names.append("artifact_hash_match")
+            blockers.append(msg)
+        else:
+            try:
+                computed_patch_hash = verify_patch_integrity(
+                    effective_patch_content, binding.patch_hash
+                )
+            except ArtifactMismatchError as err:
+                hash_ok = False
+                msg = str(err)
+                checks.append(
+                    ReadinessCheck(
+                        check_name="artifact_hash_match", passed=False, details=msg
+                    )
+                )
+                failed_names.append("artifact_hash_match")
+                blockers.append(msg)
+            else:
+                if current_patch_hash is not None and not hmac.compare_digest(
+                    current_patch_hash.strip().lower(), computed_patch_hash
+                ):
+                    hash_ok = False
+                    msg = (
+                        "Provided current_patch_hash does not match computed "
+                        "SHA-256 of patch content."
+                    )
+                    checks.append(
+                        ReadinessCheck(
+                            check_name="artifact_hash_match",
+                            passed=False,
+                            details=msg,
+                        )
+                    )
+                    failed_names.append("artifact_hash_match")
+                    blockers.append(msg)
+
         if current_review_hash and binding.review_hash:
-            if (
-                current_review_hash.strip().lower()
-                != binding.review_hash.strip().lower()
+            if not hmac.compare_digest(
+                current_review_hash.strip().lower(),
+                binding.review_hash.strip().lower(),
             ):
                 hash_ok = False
                 msg = "Current review hash does not match bound approval review hash."
@@ -467,14 +759,17 @@ class ReleaseReadinessEngine:
                         check_name="artifact_hash_match", passed=False, details=msg
                     )
                 )
-                failed_names.append("artifact_hash_match")
+                if "artifact_hash_match" not in failed_names:
+                    failed_names.append("artifact_hash_match")
                 blockers.append(msg)
         if hash_ok:
             checks.append(
                 ReadinessCheck(
                     check_name="artifact_hash_match",
                     passed=True,
-                    details="All bound artifact hashes match candidate hashes.",
+                    details=(
+                        "All bound artifact hashes and exact patch digest verified."
+                    ),
                 )
             )
             passed_names.append("artifact_hash_match")
@@ -511,18 +806,164 @@ class ReleaseReadinessEngine:
             failed_names.append("target_branch_valid")
             blockers.append(msg)
 
-        # Check 13: Unauthorized changes / protected paths
-        changes_source = generation_result
-        if changes_source is None and request.metadata:
-            changes_source = request.metadata.get(
-                "generation_result"
-            ) or request.metadata.get("changes")
+        # Check 13: Actual patch inspection, canonical path safety & trusted scope
+        # Never trust caller-controlled request.metadata["generation_result"].
+        check13_errors: list[str] = []
 
-        if changes_source is None:
-            msg = (
-                "Missing required generation result: "
+        if effective_patch_content is None:
+            check13_errors.append(
+                "Missing patch content: cannot inspect diff file scope."
+            )
+
+        parsed_diff = None
+        if effective_patch_content is not None:
+            try:
+                parsed_diff = parse_unified_diff(
+                    effective_patch_content,
+                    allow_deletes=True,
+                    allow_binary=False,
+                )
+                # Re-verify parsed paths against repository root if available
+                if repo_root is not None:
+                    for diff_path in parsed_diff.paths:
+                        validate_repo_relative_path(diff_path, repo_root=repo_root)
+            except (DiffParseError, PathValidationError) as err:
+                check13_errors.append(f"Unified diff inspection failed: {err}")
+
+        # Verify authorized plan presence and extract canonical scope
+        authorized_files: set[str] = set()
+        authorized_deletes: set[str] = set()
+        if effective_plan is None:
+            check13_errors.append(
+                "Missing trusted implementation plan: cannot verify file scope."
+            )
+        else:
+            authorized_files, authorized_deletes, plan_path_errors = (
+                _extract_authorized_plan_files(effective_plan, repo_root=repo_root)
+            )
+            check13_errors.extend(plan_path_errors)
+            if not authorized_files and not authorized_deletes:
+                check13_errors.append(
+                    "Implementation plan defines no authorized target files."
+                )
+
+        # Select active trusted evidence (repair evidence supersedes generation)
+        is_repaired_artifact = (
+            stored_artifact is not None
+            and stored_artifact.artifact_type == ArtifactType.REPAIRED_PATCH
+        )
+        active_evidence: Any = None
+        if effective_repair_result is not None:
+            active_evidence = effective_repair_result
+            if isinstance(effective_repair_result, dict):
+                rep_patch = effective_repair_result.get("patch_content")
+                if isinstance(rep_patch, str) and effective_patch_content is not None:
+                    if not hmac.compare_digest(
+                        compute_patch_sha256(rep_patch),
+                        compute_patch_sha256(effective_patch_content),
+                    ):
+                        check13_errors.append(
+                            "Repair evidence patch_content does not match active patch."
+                        )
+            elif hasattr(effective_repair_result, "patch_content"):
+                rep_patch = getattr(effective_repair_result, "patch_content", None)
+                if (
+                    isinstance(rep_patch, str)
+                    and rep_patch
+                    and effective_patch_content is not None
+                ):
+                    if not hmac.compare_digest(
+                        compute_patch_sha256(rep_patch),
+                        compute_patch_sha256(effective_patch_content),
+                    ):
+                        check13_errors.append(
+                            "Repair evidence patch_content does not match active patch."
+                        )
+        elif is_repaired_artifact:
+            check13_errors.append(
+                "Missing repair evidence for repaired patch artifact: "
+                "cannot rely on stale generation evidence."
+            )
+        elif effective_generation_result is not None:
+            active_evidence = effective_generation_result
+            gen_patch = (
+                effective_generation_result.get("patch_content")
+                if isinstance(effective_generation_result, dict)
+                else getattr(effective_generation_result, "patch_content", None)
+            )
+            if (
+                isinstance(gen_patch, str)
+                and gen_patch
+                and effective_patch_content is not None
+                and not hmac.compare_digest(
+                    compute_patch_sha256(gen_patch),
+                    compute_patch_sha256(effective_patch_content),
+                )
+            ):
+                check13_errors.append(
+                    "Stale generation evidence detected: patch_content differs from "
+                    "generation_result without matching repair evidence."
+                )
+        else:
+            check13_errors.append(
+                "Missing required generation result or repair evidence: "
                 "cannot verify change authorization."
             )
+
+        evidence_records: list[tuple[str, ChangeType]] = []
+        if active_evidence is not None:
+            evidence_records, ev_errors = _extract_evidence_changes(
+                active_evidence, repo_root=repo_root
+            )
+            check13_errors.extend(ev_errors)
+
+        # Cross-check parsed diff paths, evidence paths, and plan authorization
+        if parsed_diff is not None and not check13_errors:
+            evidence_paths = {p for p, _ in evidence_records}
+            evidence_deletes = {
+                p for p, ctype in evidence_records if ctype == ChangeType.DELETE
+            }
+            diff_paths = set(parsed_diff.paths)
+
+            for file_change in parsed_diff.files:
+                if (
+                    file_change.change_type == ChangeType.DELETE
+                    and file_change.path not in authorized_deletes
+                ):
+                    check13_errors.append(
+                        f"Unauthorized file deletion in diff: '{file_change.path}'"
+                    )
+
+            for del_path in evidence_deletes:
+                if del_path not in authorized_deletes:
+                    check13_errors.append(
+                        f"Unauthorized file deletion in change evidence: '{del_path}'"
+                    )
+
+            for dpath in sorted(diff_paths):
+                if dpath not in evidence_paths:
+                    check13_errors.append(
+                        f"Diff modifies '{dpath}' which is absent from trusted "
+                        "generation/repair evidence."
+                    )
+                if dpath not in authorized_files and dpath not in authorized_deletes:
+                    check13_errors.append(
+                        f"Diff touches '{dpath}' outside authorized plan scope."
+                    )
+
+            for epath in sorted(evidence_paths):
+                if epath not in authorized_files and epath not in authorized_deletes:
+                    check13_errors.append(
+                        f"Proposed change '{epath}' is outside authorized plan scope."
+                    )
+                if epath not in diff_paths:
+                    check13_errors.append(
+                        f"Trusted evidence references '{epath}' which is missing "
+                        "from the verified unified diff."
+                    )
+
+        if check13_errors:
+            msg = "; ".join(check13_errors)
             checks.append(
                 ReadinessCheck(
                     check_name="unauthorized_changes_check",
@@ -533,177 +974,18 @@ class ReleaseReadinessEngine:
             failed_names.append("unauthorized_changes_check")
             blockers.append(msg)
         else:
-            raw_changes: Any = None
-            if isinstance(changes_source, dict):
-                raw_changes = (
-                    changes_source.get("changes")
-                    if "changes" in changes_source
-                    else changes_source
+            file_count = len(parsed_diff.files) if parsed_diff is not None else 0
+            checks.append(
+                ReadinessCheck(
+                    check_name="unauthorized_changes_check",
+                    passed=True,
+                    details=(
+                        f"All {file_count} verified diff file change(s) cross-checked "
+                        "against trusted evidence and authorized plan scope."
+                    ),
                 )
-            elif hasattr(changes_source, "changes"):
-                raw_changes = changes_source.changes
-            elif isinstance(changes_source, list):
-                raw_changes = changes_source
-
-            if not isinstance(raw_changes, list):
-                msg = (
-                    "Malformed generation result: expected list of changes, "
-                    f"got {type(raw_changes).__name__}."
-                )
-                checks.append(
-                    ReadinessCheck(
-                        check_name="unauthorized_changes_check",
-                        passed=False,
-                        details=msg,
-                    )
-                )
-                failed_names.append("unauthorized_changes_check")
-                blockers.append(msg)
-            elif len(raw_changes) == 0:
-                msg = (
-                    "Proposed change list is empty: "
-                    "no change evidence available to verify."
-                )
-                checks.append(
-                    ReadinessCheck(
-                        check_name="unauthorized_changes_check",
-                        passed=False,
-                        details=msg,
-                    )
-                )
-                failed_names.append("unauthorized_changes_check")
-                blockers.append(msg)
-            else:
-                authorized_files: set[str] | None = None
-                if plan is not None:
-                    auth_set: set[str] = set()
-                    for fc in getattr(plan, "files_to_modify", []) or []:
-                        p_val = (
-                            fc.path
-                            if hasattr(fc, "path")
-                            else (fc.get("path") if isinstance(fc, dict) else None)
-                        )
-                        if p_val:
-                            p_str = str(p_val).strip().replace("\\", "/")
-                            auth_set.add(p_str.lstrip("/").lower())
-                    for fc in getattr(plan, "files_to_create", []) or []:
-                        p_val = (
-                            fc.path
-                            if hasattr(fc, "path")
-                            else (fc.get("path") if isinstance(fc, dict) else None)
-                        )
-                        if p_val:
-                            p_str = str(p_val).strip().replace("\\", "/")
-                            auth_set.add(p_str.lstrip("/").lower())
-                    tp = getattr(plan, "test_plan", None)
-                    if tp is not None:
-                        for tf in getattr(tp, "tests_to_modify", []) or []:
-                            auth_set.add(
-                                str(tf).strip().replace("\\", "/").lstrip("/").lower()
-                            )
-                        for tf in getattr(tp, "tests_to_add", []) or []:
-                            auth_set.add(
-                                str(tf).strip().replace("\\", "/").lstrip("/").lower()
-                            )
-                    for task in getattr(plan, "tasks", []) or []:
-                        tf_list = (
-                            task.target_files
-                            if hasattr(task, "target_files")
-                            else (
-                                task.get("target_files", [])
-                                if isinstance(task, dict)
-                                else []
-                            )
-                        )
-                        for tf in tf_list or []:
-                            auth_set.add(
-                                str(tf).strip().replace("\\", "/").lstrip("/").lower()
-                            )
-                    for tf in getattr(plan, "authorized_files", []) or []:
-                        auth_set.add(
-                            str(tf).strip().replace("\\", "/").lstrip("/").lower()
-                        )
-                    for tf in getattr(plan, "target_files", []) or []:
-                        auth_set.add(
-                            str(tf).strip().replace("\\", "/").lstrip("/").lower()
-                        )
-
-                    if (
-                        auth_set
-                        or hasattr(plan, "files_to_modify")
-                        or hasattr(plan, "tasks")
-                    ):
-                        authorized_files = auth_set
-
-                unauthorized_issues: list[str] = []
-                malformed_issues: list[str] = []
-                protected_issues: list[str] = []
-
-                for change_item in raw_changes:
-                    change_path: str | None = None
-                    if isinstance(change_item, dict):
-                        change_path = change_item.get("path") or change_item.get(
-                            "file_path"
-                        )
-                    elif hasattr(change_item, "path"):
-                        change_path = change_item.path
-                    elif hasattr(change_item, "file_path"):
-                        change_path = change_item.file_path
-                    elif isinstance(change_item, str):
-                        change_path = change_item
-
-                    if (
-                        not change_path
-                        or not isinstance(change_path, str)
-                        or not change_path.strip()
-                    ):
-                        malformed_issues.append(
-                            f"Malformed change record: {change_item}"
-                        )
-                        continue
-
-                    norm = change_path.strip().replace("\\", "/").lstrip("/")
-                    norm_lower = norm.lower()
-
-                    if _is_protected_path(norm):
-                        protected_issues.append(
-                            f"Proposed change targets protected path: '{norm}'"
-                        )
-
-                    if (
-                        authorized_files is not None
-                        and norm_lower not in authorized_files
-                    ):
-                        unauthorized_issues.append(
-                            f"Proposed change '{norm}' is outside authorized plan scope"
-                        )
-
-                if malformed_issues or protected_issues or unauthorized_issues:
-                    all_issues = (
-                        malformed_issues + protected_issues + unauthorized_issues
-                    )
-                    msg = "; ".join(all_issues)
-                    checks.append(
-                        ReadinessCheck(
-                            check_name="unauthorized_changes_check",
-                            passed=False,
-                            details=msg,
-                        )
-                    )
-                    failed_names.append("unauthorized_changes_check")
-                    blockers.append(msg)
-                else:
-                    checks.append(
-                        ReadinessCheck(
-                            check_name="unauthorized_changes_check",
-                            passed=True,
-                            details=(
-                                f"All {len(raw_changes)} proposed file change(s) "
-                                "verified safe and authorized."
-                            ),
-                        )
-                    )
-                    passed_names.append("unauthorized_changes_check")
+            )
+            passed_names.append("unauthorized_changes_check")
 
         # Determine overall readiness status
         if len(failed_names) == 0 and len(blockers) == 0:

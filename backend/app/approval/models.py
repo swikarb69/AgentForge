@@ -1,5 +1,8 @@
 """Data models for human approval and controlled release engine."""
 
+import hashlib
+import hmac
+import json
 import re
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -82,6 +85,20 @@ class ArtifactBinding(BaseModel):
     target_branch: str = Field(
         default="main", description="Target git branch intended for release"
     )
+    artifact_id: str | None = Field(
+        default=None, description="Content-addressed server-side vault artifact ID"
+    )
+    artifact_version: int = Field(
+        default=1,
+        ge=1,
+        description="Version of the bound artifact inside the server-side vault",
+    )
+    evidence_digest: str | None = Field(
+        default=None,
+        description=(
+            "SHA-256 digest of trusted upstream generation/repair/plan evidence"
+        ),
+    )
 
     @field_validator("patch_hash")
     @classmethod
@@ -94,7 +111,7 @@ class ArtifactBinding(BaseModel):
             )
         return cleaned
 
-    @field_validator("plan_hash", "verification_hash", "review_hash")
+    @field_validator("plan_hash", "verification_hash", "review_hash", "evidence_digest")
     @classmethod
     def validate_optional_sha256(cls, value: str | None) -> str | None:
         """Validate optional artifact hashes conform to 64-character SHA-256."""
@@ -106,6 +123,31 @@ class ArtifactBinding(BaseModel):
                 "Artifact hash must be a valid 64-character hexadecimal SHA-256 string"
             )
         return cleaned
+
+    def compute_binding_seal(self) -> str:
+        """Compute canonical SHA-256 structural integrity seal over the binding.
+
+        Note: This is an unkeyed SHA-256 digest used to detect accidental
+        or non-privileged payload drift, not a keyed cryptographic MAC.
+        """
+        payload = {
+            "patch_hash": self.patch_hash,
+            "plan_id": self.plan_id,
+            "plan_hash": self.plan_hash,
+            "verification_id": self.verification_id,
+            "verification_hash": self.verification_hash,
+            "review_id": self.review_id,
+            "review_hash": self.review_hash,
+            "base_commit": self.base_commit,
+            "target_branch": self.target_branch,
+            "artifact_id": self.artifact_id,
+            "artifact_version": self.artifact_version,
+            "evidence_digest": self.evidence_digest,
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest().lower()
 
     @field_validator("base_commit")
     @classmethod
@@ -184,6 +226,15 @@ class ApprovalDecision(BaseModel):
         default=None,
         description="SHA-256 hash of patch inspected when deciding",
     )
+    associated_artifact_id: str | None = Field(
+        default=None,
+        description="Server-side vault artifact identifier inspected when deciding",
+    )
+    associated_artifact_version: int | None = Field(
+        default=None,
+        ge=1,
+        description="Artifact version inspected when deciding",
+    )
     timestamp: str = Field(
         default_factory=lambda: datetime.now(UTC).isoformat(),
         description="ISO 8601 decision timestamp",
@@ -215,6 +266,11 @@ class ApprovalDecision(BaseModel):
     @model_validator(mode="after")
     def validate_reason_requirements(self) -> "ApprovalDecision":
         """Enforce mandatory reasons for negative or disruptive decisions."""
+        if self.outcome == DecisionOutcome.APPROVED and not self.associated_patch_hash:
+            raise ValueError(
+                "An APPROVED decision must include a non-null associated_patch_hash "
+                "cryptographically binding the decision to the inspected patch."
+            )
         disruptive_outcomes = {
             DecisionOutcome.REJECTED,
             DecisionOutcome.CHANGES_REQUESTED,
@@ -293,6 +349,13 @@ class ApprovalRequest(BaseModel):
     artifact_binding: ArtifactBinding = Field(
         description="Immutable cryptographic bindings to candidate artifacts"
     )
+    binding_seal: str | None = Field(
+        default=None,
+        description=(
+            "Unkeyed SHA-256 structural integrity digest locking artifact_binding "
+            "against non-authorized field drift (not a keyed MAC)"
+        ),
+    )
     decisions: list[ApprovalDecision] = Field(
         default_factory=list,
         description="Chronological log of decisions submitted for this request",
@@ -342,6 +405,9 @@ class ApprovalRequest(BaseModel):
         ):
             self.required_approvers = self.approval_policy.minimum_approvers
 
+        if self.binding_seal is None:
+            self.binding_seal = self.artifact_binding.compute_binding_seal()
+
         if self.expires_at is None:
             try:
                 created_dt = datetime.fromisoformat(self.created_at)
@@ -351,3 +417,10 @@ class ApprovalRequest(BaseModel):
             self.expires_at = expiry_dt.isoformat()
 
         return self
+
+    def verify_binding_seal(self) -> bool:
+        """Verify that artifact_binding has not mutated since request binding."""
+        if not self.binding_seal:
+            return False
+        expected = self.artifact_binding.compute_binding_seal()
+        return hmac.compare_digest(expected, self.binding_seal.strip().lower())

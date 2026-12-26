@@ -1,14 +1,19 @@
 """Append-only audit trail and tamper-evident event verification."""
 
+from __future__ import annotations
+
 import hashlib
 import json
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from backend.app.review.models import redact_secrets
+
+if TYPE_CHECKING:
+    from backend.app.approval.governance_store import SqliteGovernanceStore
 
 GENESIS_HASH = "0" * 64
 
@@ -72,16 +77,25 @@ def compute_event_hash(event: AuditEventRecord) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _sanitize_audit_value(value: Any) -> Any:
+    """Recursively redact secret-like values before audit serialization."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_audit_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_audit_value(item) for item in value]
+    return value
+
+
 class AuditTrailStore:
-    """In-memory append-only tamper-evident audit store.
+    """Append-only tamper-evident audit store with optional SQLite backing."""
 
-    Durability Notice:
-    This in-memory store persists audit records in RAM for the lifetime of
-    the process. It provides cryptographic hash-chaining for tamper evidence,
-    but does not provide hardware WORM or external distributed ledger durability.
-    """
-
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        governance_store: SqliteGovernanceStore | None = None,
+    ) -> None:
+        self._governance_store = governance_store
         self._events_by_approval: dict[str, list[AuditEventRecord]] = {}
         self._all_events: list[AuditEventRecord] = []
 
@@ -98,18 +112,18 @@ class AuditTrailStore:
         metadata: dict[str, Any] | None = None,
     ) -> AuditEventRecord:
         """Create and append an audit event into the tamper-evident hash chain."""
-        history = self._events_by_approval.setdefault(approval_id, [])
+        if self._governance_store is not None:
+            history = self._governance_store.load_audit_events(approval_id)
+            self._events_by_approval[approval_id] = history
+        else:
+            history = self._events_by_approval.setdefault(approval_id, [])
         seq = len(history) + 1
         prev_hash = history[-1].event_hash if history else GENESIS_HASH
 
-        # Sanitize metadata to prevent secret leakage
-        clean_metadata: dict[str, Any] = {}
-        if metadata:
-            for k, v in metadata.items():
-                if isinstance(v, str):
-                    clean_metadata[k] = redact_secrets(v)
-                else:
-                    clean_metadata[k] = v
+        # Sanitize metadata recursively to prevent secret or token leakage
+        clean_metadata: dict[str, Any] = (
+            _sanitize_audit_value(metadata) if metadata else {}
+        )
 
         record = AuditEventRecord(
             event_id=f"evt_{uuid4().hex[:16]}",
@@ -127,16 +141,23 @@ class AuditTrailStore:
         )
         record.event_hash = compute_event_hash(record)
 
+        if self._governance_store is not None:
+            self._governance_store.append_audit_event(record)
+
         history.append(record)
         self._all_events.append(record)
         return record
 
     def get_events(self, approval_id: str) -> list[AuditEventRecord]:
         """Retrieve chronological audit records for an approval request."""
+        if self._governance_store is not None:
+            return self._governance_store.load_audit_events(approval_id)
         return list(self._events_by_approval.get(approval_id, []))
 
     def get_all_events(self) -> list[AuditEventRecord]:
         """Retrieve complete chronological log of all audit events."""
+        if self._governance_store is not None:
+            return self._governance_store.load_audit_events()
         return list(self._all_events)
 
     def verify_integrity(self, approval_id: str) -> tuple[bool, list[str]]:
@@ -144,7 +165,16 @@ class AuditTrailStore:
 
         Detects tampering, missing records, altered fields, or broken chains.
         """
-        records = self._events_by_approval.get(approval_id, [])
+        mem_records = self._events_by_approval.get(approval_id)
+        if self._governance_store is not None:
+            persisted_records = self._governance_store.load_audit_events(approval_id)
+            if mem_records is not None and mem_records != persisted_records:
+                # In-memory cache diverged or was mutated; verify cached records too
+                records = mem_records
+            else:
+                records = persisted_records
+        else:
+            records = list(mem_records or [])
         if not records:
             return True, []
 

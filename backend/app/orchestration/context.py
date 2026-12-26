@@ -77,6 +77,18 @@ class WorkflowArtifactReferences(BaseModel):
         default=None,
         description="SHA-256 fingerprint of approval record",
     )
+    active_artifact_id: str | None = Field(
+        default=None,
+        description="Server-side vault artifact ID for active candidate patch",
+    )
+    active_artifact_version: int = Field(
+        default=1,
+        description="Version of active server-side vault artifact",
+    )
+    active_evidence_digest: str | None = Field(
+        default=None,
+        description="SHA-256 digest of active vault artifact evidence",
+    )
     release_id: str | None = Field(
         default=None,
         description="Controlled release execution identifier",

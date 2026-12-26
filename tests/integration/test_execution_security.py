@@ -27,7 +27,7 @@ def test_security_docker_unavailable_prohibits_host_fallback() -> None:
         patch_content=(
             "--- a/app/main.py\n"
             "+++ b/app/main.py\n"
-            "@@ -4,3 +4,3 @@\n"
+            "@@ -4,2 +4,2 @@\n"
             " def main() -> None:\n"
             '-    print("Sample Project Running")\n'
             '+    print("Sample Project Running Verified")\n'

@@ -330,6 +330,7 @@ def test_authorization_duplicate_decision_rejection() -> None:
         actor_id="dave",
         actor_role=ApprovalRole.APPROVER,
         outcome=DecisionOutcome.APPROVED,
+        associated_patch_hash=VALID_HASH_A,
     )
     req = make_test_request(requested_by="alice", decisions=[prior_decision])
 
@@ -357,6 +358,7 @@ def test_authorization_check_can_revoke() -> None:
         actor_id="approver_dave",
         actor_role=ApprovalRole.APPROVER,
         outcome=DecisionOutcome.APPROVED,
+        associated_patch_hash=VALID_HASH_A,
     )
     req = make_test_request(
         requested_by="alice",

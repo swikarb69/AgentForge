@@ -72,7 +72,7 @@ SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         r'\1="[REDACTED]"',
     ),
     (
-        re.compile(r"""gh[pousr]_[A-Za-z0-9_]{36,255}"""),
+        re.compile(r"""(?:github_pat|gh[pousr])_[A-Za-z0-9_]{20,255}"""),
         "[REDACTED_GITHUB_TOKEN]",
     ),
     (

@@ -67,3 +67,11 @@ class ReleaseNotReadyError(ReleaseError):
 
 class ReleaseProviderError(ReleaseError):
     """Raised when an external release provider encounters an operational failure."""
+
+
+class ArtifactVaultError(ApprovalError):
+    """Raised when artifact storage, retrieval, or verification fails."""
+
+
+class ReleaseConflictError(ReleaseError):
+    """Raised on concurrent release contention, stale leases, or key conflicts."""

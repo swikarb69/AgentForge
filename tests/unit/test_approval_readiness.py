@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from backend.app.approval.integrity import compute_patch_sha256
 from backend.app.approval.models import (
     ApprovalDecision,
     ApprovalPolicy,
@@ -17,7 +18,15 @@ from backend.app.approval.readiness import (
     ReleaseReadinessEngine,
 )
 
-VALID_HASH_A = "a" * 64
+VALID_PATCH_CONTENT = (
+    "diff --git a/src/app.py b/src/app.py\n"
+    "--- a/src/app.py\n"
+    "+++ b/src/app.py\n"
+    "@@ -1,1 +1,1 @@\n"
+    "-print('old')\n"
+    "+print('ready')\n"
+)
+VALID_HASH_A = compute_patch_sha256(VALID_PATCH_CONTENT)
 VALID_HASH_B = "b" * 64
 VALID_HASH_C = "c" * 64
 
@@ -95,8 +104,10 @@ def test_readiness_all_checks_passed() -> None:
     report = engine.evaluate(
         request=req,
         plan=MockPlan(),
+        generation_result=req.metadata["generation_result"],
         verification_report=MockVerificationReport(),
         review_report=MockReviewReport(),
+        patch_content=VALID_PATCH_CONTENT,
     )
     assert report.is_release_ready is True
     assert report.status == ReadinessStatus.READY
@@ -118,6 +129,7 @@ def test_readiness_fails_on_missing_review_report() -> None:
         plan=MockPlan(),
         verification_report=MockVerificationReport(),
         review_report=None,
+        patch_content=VALID_PATCH_CONTENT,
     )
     assert report.is_release_ready is False
     assert report.status in (ReadinessStatus.BLOCKED, ReadinessStatus.REQUIRES_REVIEW)
@@ -141,6 +153,7 @@ def test_readiness_fails_on_critical_review_findings() -> None:
         plan=MockPlan(),
         verification_report=MockVerificationReport(),
         review_report=BadReviewReport(),
+        patch_content=VALID_PATCH_CONTENT,
     )
     assert report.is_release_ready is False
     assert report.status == ReadinessStatus.BLOCKED
@@ -158,6 +171,7 @@ def test_readiness_fails_on_unapproved_status() -> None:
         plan=MockPlan(),
         verification_report=MockVerificationReport(),
         review_report=MockReviewReport(),
+        patch_content=VALID_PATCH_CONTENT,
     )
     assert report.is_release_ready is False
     assert report.status == ReadinessStatus.NOT_READY
@@ -178,6 +192,7 @@ def test_readiness_fails_on_execution_verification_failure() -> None:
         plan=MockPlan(),
         verification_report=FailingVerification(),
         review_report=MockReviewReport(),
+        patch_content=VALID_PATCH_CONTENT,
     )
     assert report.is_release_ready is False
     assert "execution_verification" in report.failed_checks
@@ -198,6 +213,7 @@ def test_readiness_fails_on_unresolved_repair_session() -> None:
         verification_report=MockVerificationReport(),
         review_report=MockReviewReport(),
         repair_session=FailedRepair(),
+        patch_content=VALID_PATCH_CONTENT,
     )
     assert report.is_release_ready is False
     assert "repair_status" in report.failed_checks
@@ -214,6 +230,7 @@ def test_readiness_fails_on_artifact_hash_mismatch() -> None:
         verification_report=MockVerificationReport(),
         review_report=MockReviewReport(),
         current_patch_hash="9" * 64,  # altered
+        patch_content=VALID_PATCH_CONTENT,
     )
     assert report.is_release_ready is False
     assert "artifact_hash_match" in report.failed_checks
@@ -230,6 +247,7 @@ def test_readiness_fails_on_disallowed_target_branch() -> None:
         plan=MockPlan(),
         verification_report=MockVerificationReport(),
         review_report=MockReviewReport(),
+        patch_content=VALID_PATCH_CONTENT,
     )
     assert report.is_release_ready is False
     assert "target_branch_valid" in report.failed_checks
@@ -248,6 +266,7 @@ def test_readiness_fails_on_plan_id_mismatch() -> None:
         plan=MismatchedPlan(),
         verification_report=MockVerificationReport(),
         review_report=MockReviewReport(),
+        patch_content=VALID_PATCH_CONTENT,
     )
     assert report.is_release_ready is False
     assert "plan_verification" in report.failed_checks
@@ -280,6 +299,7 @@ def test_readiness_check13_rejects_protected_path() -> None:
             verification_report=MockVerificationReport(),
             review_report=MockReviewReport(),
             generation_result=gen_result,
+            patch_content=VALID_PATCH_CONTENT,
         )
         assert report.is_release_ready is False, f"Expected blocked for {p}"
         assert "unauthorized_changes_check" in report.failed_checks, (
@@ -310,6 +330,7 @@ def test_readiness_check13_rejects_out_of_scope_file() -> None:
         verification_report=MockVerificationReport(),
         review_report=MockReviewReport(),
         generation_result=gen_result,
+        patch_content=VALID_PATCH_CONTENT,
     )
     assert report.is_release_ready is False
     assert "unauthorized_changes_check" in report.failed_checks
@@ -319,7 +340,24 @@ def test_readiness_check13_rejects_out_of_scope_file() -> None:
 def test_readiness_check13_passes_valid_authorized_changes() -> None:
     """Test Check 13 passes when changes are authorized and safe."""
     engine = ReleaseReadinessEngine()
+    multi_patch = (
+        "diff --git a/src/app.py b/src/app.py\n"
+        "--- a/src/app.py\n"
+        "+++ b/src/app.py\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-print('old')\n"
+        "+print('ok')\n"
+        "diff --git a/src/utils.py b/src/utils.py\n"
+        "--- a/src/utils.py\n"
+        "+++ b/src/utils.py\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-print('old_util')\n"
+        "+print('util')\n"
+    )
     req = make_approved_candidate()
+    req.artifact_binding.patch_hash = compute_patch_sha256(multi_patch)
+    req.decisions[0].associated_patch_hash = req.artifact_binding.patch_hash
+    req.binding_seal = req.artifact_binding.compute_binding_seal()
 
     class ScopedPlan:
         plan_id = "plan_01"
@@ -342,6 +380,7 @@ def test_readiness_check13_passes_valid_authorized_changes() -> None:
         verification_report=MockVerificationReport(),
         review_report=MockReviewReport(),
         generation_result=gen_result,
+        patch_content=multi_patch,
     )
     assert report.is_release_ready is True
     assert "unauthorized_changes_check" in report.passed_checks
@@ -360,6 +399,7 @@ def test_readiness_check13_fails_closed_on_missing_generation_result() -> None:
         verification_report=MockVerificationReport(),
         review_report=MockReviewReport(),
         generation_result=None,
+        patch_content=VALID_PATCH_CONTENT,
     )
     assert report.is_release_ready is False
     assert "unauthorized_changes_check" in report.failed_checks
@@ -380,6 +420,7 @@ def test_readiness_check13_fails_closed_on_empty_change_list() -> None:
         verification_report=MockVerificationReport(),
         review_report=MockReviewReport(),
         generation_result=gen_result,
+        patch_content=VALID_PATCH_CONTENT,
     )
     assert report.is_release_ready is False
     assert "unauthorized_changes_check" in report.failed_checks
@@ -404,6 +445,65 @@ def test_readiness_check13_fails_closed_on_malformed_change_record() -> None:
             verification_report=MockVerificationReport(),
             review_report=MockReviewReport(),
             generation_result=gen_result,
+            patch_content=VALID_PATCH_CONTENT,
         )
         assert report.is_release_ready is False
         assert "unauthorized_changes_check" in report.failed_checks
+
+
+# ==============================================================================
+# Check 11: Exact Patch Cryptographic Integrity Regression Tests
+# ==============================================================================
+
+
+def test_readiness_check11_fails_when_patch_content_missing() -> None:
+    """Check 11 must never fall back to binding.patch_hash or trust caller hash."""
+    engine = ReleaseReadinessEngine()
+    req = make_approved_candidate()
+
+    # Even if current_patch_hash matches binding.patch_hash, missing patch_content fails
+    report = engine.evaluate(
+        request=req,
+        plan=MockPlan(),
+        verification_report=MockVerificationReport(),
+        review_report=MockReviewReport(),
+        current_patch_hash=req.artifact_binding.patch_hash,
+        patch_content=None,
+    )
+    assert report.is_release_ready is False
+    assert "artifact_hash_match" in report.failed_checks
+    assert any("Missing patch content" in b for b in report.blocking_reasons)
+
+
+def test_readiness_check11_fails_on_empty_or_mismatched_patch_content() -> None:
+    """Check 11 rejects empty, whitespace, and tampered patch_content."""
+    engine = ReleaseReadinessEngine()
+    req = make_approved_candidate()
+
+    for bad_patch in ["", "   \n", VALID_PATCH_CONTENT + "# tampered\n"]:
+        report = engine.evaluate(
+            request=req,
+            plan=MockPlan(),
+            verification_report=MockVerificationReport(),
+            review_report=MockReviewReport(),
+            patch_content=bad_patch,
+        )
+        assert report.is_release_ready is False
+        assert "artifact_hash_match" in report.failed_checks
+
+
+def test_readiness_check11_fails_on_malformed_binding_hash() -> None:
+    """Check 11 rejects malformed approved patch_hash values."""
+    engine = ReleaseReadinessEngine()
+    req = make_approved_candidate()
+    req.artifact_binding.patch_hash = "malformed-not-hex"
+
+    report = engine.evaluate(
+        request=req,
+        plan=MockPlan(),
+        verification_report=MockVerificationReport(),
+        review_report=MockReviewReport(),
+        patch_content=VALID_PATCH_CONTENT,
+    )
+    assert report.is_release_ready is False
+    assert "artifact_hash_match" in report.failed_checks

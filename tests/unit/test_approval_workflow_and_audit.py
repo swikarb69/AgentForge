@@ -520,6 +520,7 @@ def test_decision_service_revocation_lifecycle() -> None:
         actor=approver,
         approval_id=req.approval_id,
         outcome=DecisionOutcome.APPROVED,
+        associated_patch_hash=binding.patch_hash,
     )
 
     # Revoke by original approver
@@ -586,6 +587,7 @@ def test_decision_service_invalidate_on_material_change() -> None:
         actor=approver,
         approval_id=req.approval_id,
         outcome=DecisionOutcome.APPROVED,
+        associated_patch_hash=binding.patch_hash,
     )
     assert req.status == ApprovalStatus.APPROVED
 

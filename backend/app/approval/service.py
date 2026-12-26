@@ -3,6 +3,7 @@
 from pathlib import Path
 from typing import Any
 
+from backend.app.approval.artifact_vault import SqliteArtifactVault
 from backend.app.approval.audit import (
     AuditEventRecord,
     AuditTrailStore,
@@ -10,6 +11,7 @@ from backend.app.approval.audit import (
 from backend.app.approval.authorization import AuthorizationEngine
 from backend.app.approval.decision_service import ApprovalDecisionService
 from backend.app.approval.expiration import ExpirationManager
+from backend.app.approval.governance_store import SqliteGovernanceStore
 from backend.app.approval.identity import (
     IdentityProvider,
     LocalTestIdentityProvider,
@@ -58,6 +60,8 @@ class ApprovalService:
         readiness_engine: ReleaseReadinessEngine | None = None,
         release_provider: ReleaseProvider | None = None,
         release_service: ControlledReleaseService | None = None,
+        artifact_vault: SqliteArtifactVault | None = None,
+        governance_store: SqliteGovernanceStore | None = None,
     ) -> None:
         self._explicit_identity_provider = identity_provider
         self._default_test_provider: LocalTestIdentityProvider | None = (
@@ -65,10 +69,18 @@ class ApprovalService:
             if settings.is_production
             else LocalTestIdentityProvider(populate_defaults=True)
         )
+        self.artifact_vault = artifact_vault or SqliteArtifactVault()
+        self.governance_store = governance_store or (
+            request_service.governance_store
+            if request_service and request_service.governance_store is not None
+            else SqliteGovernanceStore(vault=self.artifact_vault)
+        )
         self.auth_engine = auth_engine or AuthorizationEngine(
             identity_provider=self.identity_provider
         )
-        self.audit_store = audit_store or AuditTrailStore()
+        self.audit_store = audit_store or AuditTrailStore(
+            governance_store=self.governance_store
+        )
         self.state_machine = state_machine or ApprovalStateMachine()
         self.expiration_manager = expiration_manager or ExpirationManager(
             state_machine=self.state_machine,
@@ -79,6 +91,7 @@ class ApprovalService:
             audit_store=self.audit_store,
             state_machine=self.state_machine,
             expiration_manager=self.expiration_manager,
+            governance_store=self.governance_store,
         )
         self.decision_service = decision_service or ApprovalDecisionService(
             request_service=self.request_service,
@@ -86,12 +99,16 @@ class ApprovalService:
             state_machine=self.state_machine,
             audit_store=self.audit_store,
         )
-        self.readiness_engine = readiness_engine or ReleaseReadinessEngine()
+        self.readiness_engine = readiness_engine or ReleaseReadinessEngine(
+            artifact_vault=self.artifact_vault
+        )
         if release_provider is not None:
-            self.release_provider = release_provider
+            self.release_provider: ReleaseProvider = release_provider
         elif release_service is not None:
             self.release_provider = release_service.release_provider
-        elif settings.GITHUB_TOKEN and settings.GITHUB_TOKEN.get_secret_value().strip():
+        elif (
+            settings.GITHUB_TOKEN and settings.GITHUB_TOKEN.get_secret_value().strip()
+        ) or settings.is_production:
             self.release_provider = GitHubReleaseProvider()
         else:
             self.release_provider = MockReleaseProvider()
@@ -101,6 +118,8 @@ class ApprovalService:
             readiness_engine=self.readiness_engine,
             release_provider=self.release_provider,
             audit_store=self.audit_store,
+            artifact_vault=self.artifact_vault,
+            governance_store=self.governance_store,
         )
 
     @property
@@ -142,6 +161,14 @@ class ApprovalService:
         metadata: dict[str, Any] | None = None,
     ) -> ApprovalRequest:
         """Create and register a new human approval request for a release candidate."""
+        if artifact_binding.artifact_id is not None:
+            self.artifact_vault.get_artifact(
+                repository_id=repository_id,
+                artifact_id=artifact_binding.artifact_id,
+                expected_patch_hash=artifact_binding.patch_hash,
+                actor=actor,
+            )
+
         return self.request_service.create_request(
             actor=actor,
             repository_id=repository_id,
@@ -159,17 +186,28 @@ class ApprovalService:
             metadata=metadata,
         )
 
-    def get_approval_request(self, approval_id: str) -> ApprovalRequest:
-        """Fetch approval request with on-read expiration check."""
-        return self.request_service.get_request(approval_id)
+    def get_approval_request(
+        self,
+        approval_id: str,
+        actor: UserIdentity | None = None,
+    ) -> ApprovalRequest:
+        """Fetch approval request with expiration check and optional ACL check."""
+        request = self.request_service.get_request(approval_id)
+        if actor is not None:
+            self.auth_engine.enforce_can_read_repository(actor, request.repository_id)
+        return request
 
     def list_approval_requests(
         self,
         repository_id: str | None = None,
         candidate_id: str | None = None,
         status_filter: str | None = None,
+        actor: UserIdentity | None = None,
     ) -> list[ApprovalRequest]:
-        """List active approval requests filtered by repository or status."""
+        """List approval requests filtered by repository, candidate, or status."""
+        if actor is not None and repository_id is not None:
+            self.auth_engine.enforce_can_read_repository(actor, repository_id)
+
         st = ApprovalStatus(status_filter) if status_filter else None
         results = self.request_service.list_requests(
             repository_id=repository_id,
@@ -177,6 +215,14 @@ class ApprovalService:
         )
         if candidate_id:
             results = [r for r in results if r.release_candidate_id == candidate_id]
+        if actor is not None:
+            results = [
+                r
+                for r in results
+                if self.auth_engine.check_can_read_repository(
+                    actor, r.repository_id
+                ).allowed
+            ]
         return results
 
     def submit_decision(
@@ -187,6 +233,8 @@ class ApprovalService:
         comments: str | None = None,
         current_patch_hash: str | None = None,
         current_review_hash: str | None = None,
+        associated_artifact_id: str | None = None,
+        associated_artifact_version: int | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> ApprovalRequest:
         """Submit an authorized human approval or rejection decision."""
@@ -197,6 +245,8 @@ class ApprovalService:
             reason=comments,
             associated_patch_hash=current_patch_hash,
             associated_review_hash=current_review_hash,
+            associated_artifact_id=associated_artifact_id,
+            associated_artifact_version=associated_artifact_version,
             metadata=metadata,
         )
 
@@ -224,9 +274,12 @@ class ApprovalService:
         repair_session: Any = None,
         current_patch_hash: str | None = None,
         current_review_hash: str | None = None,
+        patch_content: str | None = None,
+        repair_result: Any = None,
+        actor: UserIdentity | None = None,
     ) -> ReleaseReadinessReport:
         """Evaluate complete release readiness criteria across all 13 checks."""
-        request = self.get_approval_request(approval_id)
+        request = self.get_approval_request(approval_id, actor=actor)
         return self.readiness_engine.evaluate(
             request=request,
             repository_path=repository_path,
@@ -237,6 +290,10 @@ class ApprovalService:
             repair_session=repair_session,
             current_patch_hash=current_patch_hash,
             current_review_hash=current_review_hash,
+            patch_content=patch_content,
+            repair_result=repair_result,
+            artifact_vault=self.artifact_vault,
+            actor=actor,
         )
 
     async def execute_release(
@@ -248,6 +305,14 @@ class ApprovalService:
         commit_message: str | None = None,
         custom_branch_name: str | None = None,
         metadata: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        repository_path: str | Path | None = None,
+        plan: Any = None,
+        generation_result: Any = None,
+        verification_report: Any = None,
+        review_report: Any = None,
+        repair_session: Any = None,
+        repair_result: Any = None,
     ) -> ReleaseExecutionRecord:
         """Authorize and execute release operation creating candidate branch and PR."""
         return await self.release_service.execute_release(
@@ -258,27 +323,66 @@ class ApprovalService:
             commit_message=commit_message,
             custom_branch_name=custom_branch_name,
             metadata=metadata,
+            idempotency_key=idempotency_key,
+            repository_path=repository_path,
+            plan=plan,
+            generation_result=generation_result,
+            verification_report=verification_report,
+            review_report=review_report,
+            repair_session=repair_session,
+            repair_result=repair_result,
         )
 
-    def get_release(self, release_id: str) -> ReleaseExecutionRecord | None:
-        """Fetch release execution record by ID."""
-        return self.release_service.get_release(release_id)
+    def get_release(
+        self,
+        release_id: str,
+        actor: UserIdentity | None = None,
+    ) -> ReleaseExecutionRecord | None:
+        """Fetch release execution record by ID with optional repository ACL check."""
+        record = self.release_service.get_release(release_id)
+        if record is not None and actor is not None:
+            self.auth_engine.enforce_can_read_repository(actor, record.repository_id)
+        return record
 
     def list_releases(
         self,
         repository_id: str | None = None,
         status: ReleaseStatus | None = None,
+        actor: UserIdentity | None = None,
     ) -> list[ReleaseExecutionRecord]:
-        """List recorded releases matching filter criteria."""
-        return self.release_service.list_releases(
+        """List recorded releases matching filter criteria with optional ACL filter."""
+        if actor is not None and repository_id is not None:
+            self.auth_engine.enforce_can_read_repository(actor, repository_id)
+        records = self.release_service.list_releases(
             repository_id=repository_id,
             status=status,
         )
+        if actor is not None:
+            records = [
+                rec
+                for rec in records
+                if self.auth_engine.check_can_read_repository(
+                    actor, rec.repository_id
+                ).allowed
+            ]
+        return records
 
-    def get_audit_trail(self, approval_id: str) -> list[AuditEventRecord]:
+    def get_audit_trail(
+        self,
+        approval_id: str,
+        actor: UserIdentity | None = None,
+    ) -> list[AuditEventRecord]:
         """Retrieve complete chronological audit events for an approval request."""
+        if actor is not None:
+            self.get_approval_request(approval_id, actor=actor)
         return self.audit_store.get_events(approval_id)
 
-    def verify_audit_integrity(self, approval_id: str) -> tuple[bool, list[str]]:
+    def verify_audit_integrity(
+        self,
+        approval_id: str,
+        actor: UserIdentity | None = None,
+    ) -> tuple[bool, list[str]]:
         """Verify SHA-256 hash-chain integrity of audit log for an approval request."""
+        if actor is not None:
+            self.get_approval_request(approval_id, actor=actor)
         return self.audit_store.verify_integrity(approval_id)

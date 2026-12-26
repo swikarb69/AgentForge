@@ -196,7 +196,7 @@ async def test_generation_to_execution_contract() -> None:
     diff_text = (
         "--- a/app/main.py\n"
         "+++ b/app/main.py\n"
-        "@@ -4,3 +4,3 @@\n"
+        "@@ -4,2 +4,2 @@\n"
         " def main() -> None:\n"
         '-    print("Sample Project Running")\n'
         '+    print("Sample Project Running Verified")\n'
@@ -308,28 +308,68 @@ def test_review_to_approval_contract() -> None:
 @pytest.mark.anyio
 async def test_approval_to_release_contract() -> None:
     """Contract 8: Approved request satisfies readiness and releases zero-auto-merge."""
-    patch_hash = _compute_sha256("safe release patch content")
+    patch_content = (
+        "--- a/app/auth.py\n"
+        "+++ b/app/auth.py\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-def verify_token(): return False\n"
+        "+def verify_token(): return True\n"
+    )
+    patch_hash = _compute_sha256(patch_content)
     review_hash = _compute_sha256("rev-08:completed:0")
+
+    appr_service = ApprovalService()
+    plan_payload = {
+        "plan_id": "plan-08",
+        "files_to_modify": [{"path": "app/auth.py"}],
+        "files_to_create": [],
+        "tasks": [],
+    }
+    gen_payload = {
+        "generation_id": "gen-08",
+        "status": "validated",
+        "changes": [{"path": "app/auth.py", "change_type": "modify"}],
+    }
+    stored_artifact = appr_service.artifact_vault.store_patch_artifact(
+        repository_id="swikarb69/AgentForge",
+        candidate_id="rc-contract-08",
+        patch_content=patch_content,
+        evidence={
+            "plan": plan_payload,
+            "generation_result": gen_payload,
+            "authorized_files": ["app/auth.py"],
+            "plan_id": "plan-08",
+            "generation_id": "gen-08",
+        },
+        owner_id="requester_user",
+        allowed_readers=["approver_user", "rel_op"],
+    )
 
     binding = ArtifactBinding(
         patch_hash=patch_hash,
+        plan_id="plan-08",
         review_id="rev-08",
         review_hash=review_hash,
+        artifact_id=stored_artifact.artifact_id,
+        artifact_version=stored_artifact.artifact_version,
+        evidence_digest=stored_artifact.evidence_digest,
         target_branch="main",
     )
 
-    appr_service = ApprovalService()
     requester = UserIdentity(
         actor_id="requester_user",
         username="requester",
         display_name="Requester",
         roles=[ApprovalRole.REQUESTER],
+        repository_permissions={"swikarb69/AgentForge": ["write"]},
     )
     appr_req = appr_service.create_approval_request(
         actor=requester,
         repository_id="swikarb69/AgentForge",
         release_candidate_id="rc-contract-08",
         artifact_binding=binding,
+        plan_id="plan-08",
+        generation_id="gen-08",
     )
 
     approver = UserIdentity(
@@ -347,7 +387,7 @@ async def test_approval_to_release_contract() -> None:
         current_review_hash=review_hash,
     )
 
-    # 1. Readiness check confirms is_release_ready
+    # 1. Readiness check confirms is_release_ready from trusted server vault
     readiness = appr_service.evaluate_readiness(
         approval_id=appr_req.approval_id,
         current_patch_hash=patch_hash,
@@ -366,7 +406,7 @@ async def test_approval_to_release_contract() -> None:
         actor=rel_op,
         approval_id=appr_req.approval_id,
         dry_run=True,
-        patch_content="safe release patch content",
+        patch_content=patch_content,
     )
     assert record.status == ReleaseStatus.SUCCEEDED
     assert record.pull_request is not None

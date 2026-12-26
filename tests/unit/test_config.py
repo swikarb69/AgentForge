@@ -3,6 +3,7 @@
 import os
 from unittest.mock import patch
 
+import pytest
 from pydantic import SecretStr
 
 from backend.app.core.config import Settings
@@ -25,9 +26,11 @@ def test_default_settings() -> None:
     assert settings.DEBUGGING_ENABLED is True
 
 
-def test_missing_optional_credentials() -> None:
-    """Verify application handles missing optional API credentials gracefully."""
-    settings = Settings()
+def test_missing_optional_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify application handles missing optional API credentials deterministically."""
+    for env_var in ("GITHUB_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY", "SECRET_KEY"):
+        monkeypatch.delenv(env_var, raising=False)
+    settings = Settings(_env_file=None)
     assert settings.GITHUB_TOKEN is None
     assert settings.OPENAI_API_KEY is None
     assert settings.GEMINI_API_KEY is None

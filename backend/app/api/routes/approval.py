@@ -2,7 +2,7 @@
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from backend.app.approval.audit import AuditEventRecord
@@ -14,10 +14,12 @@ from backend.app.approval.exceptions import (
     ApprovalRevokedError,
     ApprovalValidationError,
     ArtifactMismatchError,
+    ArtifactVaultError,
     ConflictingDecisionError,
     IdentityVerificationError,
     InvalidStateTransitionError,
     ReleaseAuthorizationError,
+    ReleaseConflictError,
     ReleaseError,
     ReleaseNotReadyError,
     ReleaseProviderError,
@@ -25,6 +27,7 @@ from backend.app.approval.exceptions import (
     SeparationOfDutiesError,
     UnauthorizedApproverError,
 )
+from backend.app.approval.identity import UserIdentity
 from backend.app.approval.models import (
     ApprovalPolicy,
     ApprovalRequest,
@@ -38,6 +41,7 @@ from backend.app.approval.release_models import (
     ReleaseStatus,
 )
 from backend.app.approval.service import ApprovalService
+from backend.app.review.models import redact_secrets
 
 router = APIRouter(prefix="/api/v1/approval", tags=["Approval & Release"])
 approval_service = ApprovalService()
@@ -93,6 +97,12 @@ class DecisionPayload(BaseModel):
     current_review_hash: str | None = Field(
         default=None, description="Observed review hash for validation"
     )
+    associated_artifact_id: str | None = Field(
+        default=None, description="Server-side vault artifact ID reviewed"
+    )
+    associated_artifact_version: int | None = Field(
+        default=None, ge=1, description="Artifact version reviewed"
+    )
     metadata: dict[str, Any] = Field(
         default_factory=dict, description="Supplementary decision metadata"
     )
@@ -120,11 +130,17 @@ class ReleasePayload(BaseModel):
         default=False, description="Simulate release without upstream PR creation"
     )
     patch_content: str | None = Field(
-        default=None, description="Optional raw patch contents to apply"
+        default=None,
+        description=(
+            "Exact approved patch contents to verify against bound SHA-256 hash"
+        ),
     )
     commit_message: str | None = Field(default=None, description="Git commit message")
     custom_branch_name: str | None = Field(
         default=None, description="Explicit release candidate branch name"
+    )
+    idempotency_key: str | None = Field(
+        default=None, description="Optional release idempotency key"
     )
     metadata: dict[str, Any] = Field(
         default_factory=dict, description="Supplementary release metadata"
@@ -149,8 +165,11 @@ class AuditIntegrityResponse(BaseModel):
 
 def handle_approval_exception(err: Exception) -> None:
     """Map domain exceptions to corresponding FastAPI HTTP status codes."""
+    safe_detail = redact_secrets(str(err))
     if isinstance(err, ApprovalNotFoundError):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(err))
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=safe_detail)
+    if isinstance(err, ReleaseConflictError):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=safe_detail)
     if isinstance(
         err,
         (
@@ -161,7 +180,7 @@ def handle_approval_exception(err: Exception) -> None:
             ReleaseAuthorizationError,
         ),
     ):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(err))
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=safe_detail)
     if isinstance(
         err,
         (
@@ -169,19 +188,20 @@ def handle_approval_exception(err: Exception) -> None:
             ApprovalRevokedError,
             InvalidStateTransitionError,
             ArtifactMismatchError,
+            ArtifactVaultError,
             ConflictingDecisionError,
             ReleaseNotReadyError,
             ApprovalPolicyViolationError,
             ApprovalValidationError,
         ),
     ):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=safe_detail)
     if isinstance(err, ReleaseProviderError):
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(err))
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=safe_detail)
     if isinstance(err, (ApprovalError, ReleaseError)):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=safe_detail)
     raise HTTPException(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(err)
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=safe_detail
     )
 
 
@@ -223,22 +243,71 @@ async def create_approval_request(
         raise  # unreachable, satisfies type checker
 
 
+async def _authenticate_read_actor(
+    authorization: str | None = None,
+    x_actor_token: str | None = None,
+) -> UserIdentity:
+    """Authenticate an actor for read requests strictly via request headers.
+
+    Only ``Authorization: Bearer <token>`` and ``X-Actor-Token`` headers are
+    accepted so actor credentials never appear in URL query strings or logs.
+    Shared API keys do NOT establish actor or tenant authorization.
+    """
+    candidates: list[str] = []
+
+    if authorization is not None:
+        raw_auth = authorization.strip()
+        if not raw_auth:
+            raise IdentityVerificationError("Authorization header must not be blank.")
+        parts = raw_auth.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            raise IdentityVerificationError(
+                "Malformed Authorization header; expected 'Bearer <token>'."
+            )
+        candidates.append(parts[1].strip())
+
+    if x_actor_token is not None:
+        cleaned_header = x_actor_token.strip()
+        if not cleaned_header:
+            raise IdentityVerificationError("X-Actor-Token header must not be blank.")
+        candidates.append(cleaned_header)
+
+    if not candidates:
+        raise IdentityVerificationError(
+            "Actor authentication credentials are required to read approval data."
+        )
+
+    if len(set(candidates)) > 1:
+        raise IdentityVerificationError(
+            "Conflicting actor authentication credentials supplied."
+        )
+
+    return await approval_service.authenticate_actor(candidates[0])
+
+
 @router.get(
     "/requests",
     response_model=list[ApprovalRequest],
     summary="List approval requests matching criteria",
 )
-def list_approval_requests(
+async def list_approval_requests(
     repository_id: Annotated[str | None, Query()] = None,
     candidate_id: Annotated[str | None, Query()] = None,
     request_status: Annotated[str | None, Query(alias="status")] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
 ) -> list[ApprovalRequest]:
-    """List active approval requests filtered by repository, candidate, or status."""
+    """List approval requests authorized for the authenticated actor."""
     try:
+        actor = await _authenticate_read_actor(
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+        )
         return approval_service.list_approval_requests(
             repository_id=repository_id,
             candidate_id=candidate_id,
             status_filter=request_status,
+            actor=actor,
         )
     except Exception as err:
         handle_approval_exception(err)
@@ -250,10 +319,23 @@ def list_approval_requests(
     response_model=ApprovalRequest,
     summary="Get approval request details and on-read expiration status",
 )
-def get_approval_request(approval_id: str) -> ApprovalRequest:
-    """Retrieve approval request by ID with automatic expiration evaluation."""
+async def get_approval_request(
+    approval_id: str,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
+) -> ApprovalRequest:
+    """Retrieve approval request by ID after enforcing repository authorization."""
     try:
-        return approval_service.get_approval_request(approval_id)
+        actor = await _authenticate_read_actor(
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+        )
+        try:
+            return approval_service.get_approval_request(approval_id, actor=actor)
+        except (ApprovalNotFoundError, RepositoryPermissionError):
+            raise RepositoryPermissionError(
+                "Access denied or resource not found."
+            ) from None
     except Exception as err:
         handle_approval_exception(err)
         raise
@@ -278,6 +360,8 @@ async def submit_decision(
             comments=payload.comments,
             current_patch_hash=payload.current_patch_hash,
             current_review_hash=payload.current_review_hash,
+            associated_artifact_id=payload.associated_artifact_id,
+            associated_artifact_version=payload.associated_artifact_version,
             metadata=payload.metadata,
         )
     except Exception as err:
@@ -312,10 +396,23 @@ async def revoke_approval(
     response_model=ReleaseReadinessReport,
     summary="Evaluate full release readiness criteria across all 13 checks",
 )
-def evaluate_readiness(approval_id: str) -> ReleaseReadinessReport:
+async def evaluate_readiness(
+    approval_id: str,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
+) -> ReleaseReadinessReport:
     """Inspect release candidate readiness before triggering shipping."""
     try:
-        return approval_service.evaluate_readiness(approval_id)
+        actor = await _authenticate_read_actor(
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+        )
+        try:
+            return approval_service.evaluate_readiness(approval_id, actor=actor)
+        except (ApprovalNotFoundError, RepositoryPermissionError):
+            raise RepositoryPermissionError(
+                "Access denied or resource not found."
+            ) from None
     except Exception as err:
         handle_approval_exception(err)
         raise
@@ -341,6 +438,7 @@ async def execute_release(
             patch_content=payload.patch_content,
             commit_message=payload.commit_message,
             custom_branch_name=payload.custom_branch_name,
+            idempotency_key=payload.idempotency_key,
             metadata=payload.metadata,
         )
     except Exception as err:
@@ -353,12 +451,23 @@ async def execute_release(
     response_model=list[AuditEventRecord],
     summary="Retrieve chronological audit log for approval request",
 )
-def get_audit_trail(approval_id: str) -> list[AuditEventRecord]:
-    """Retrieve tamper-evident audit history for compliance and verification."""
+async def get_audit_trail(
+    approval_id: str,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
+) -> list[AuditEventRecord]:
+    """Retrieve tamper-evident audit history for authorized repository actors."""
     try:
-        # Verify request exists first
-        approval_service.get_approval_request(approval_id)
-        return approval_service.get_audit_trail(approval_id)
+        actor = await _authenticate_read_actor(
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+        )
+        try:
+            return approval_service.get_audit_trail(approval_id, actor=actor)
+        except (ApprovalNotFoundError, RepositoryPermissionError):
+            raise RepositoryPermissionError(
+                "Access denied or resource not found."
+            ) from None
     except Exception as err:
         handle_approval_exception(err)
         raise
@@ -369,12 +478,26 @@ def get_audit_trail(approval_id: str) -> list[AuditEventRecord]:
     response_model=AuditIntegrityResponse,
     summary="Verify cryptographic hash-chain integrity of audit log",
 )
-def verify_audit_integrity(approval_id: str) -> AuditIntegrityResponse:
-    """Verify SHA-256 hash chaining to detect any tampering or deletion."""
+async def verify_audit_integrity(
+    approval_id: str,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
+) -> AuditIntegrityResponse:
+    """Verify SHA-256 hash chaining without leaking repository existence."""
     try:
-        approval_service.get_approval_request(approval_id)
-        is_valid, violations = approval_service.verify_audit_integrity(approval_id)
-        events = approval_service.get_audit_trail(approval_id)
+        actor = await _authenticate_read_actor(
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+        )
+        try:
+            is_valid, violations = approval_service.verify_audit_integrity(
+                approval_id, actor=actor
+            )
+            events = approval_service.get_audit_trail(approval_id, actor=actor)
+        except (ApprovalNotFoundError, RepositoryPermissionError):
+            raise RepositoryPermissionError(
+                "Access denied or resource not found."
+            ) from None
         return AuditIntegrityResponse(
             approval_id=approval_id,
             is_valid=is_valid,
@@ -391,15 +514,29 @@ def verify_audit_integrity(approval_id: str) -> AuditIntegrityResponse:
     response_model=ReleaseExecutionRecord,
     summary="Retrieve details of a controlled release operation",
 )
-def get_release(release_id: str) -> ReleaseExecutionRecord:
-    """Look up release execution record by ID."""
-    record = approval_service.get_release(release_id)
-    if not record:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Release operation '{release_id}' not found",
+async def get_release(
+    release_id: str,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
+) -> ReleaseExecutionRecord:
+    """Look up release execution record by ID after verifying repository ACL."""
+    try:
+        actor = await _authenticate_read_actor(
+            authorization=authorization,
+            x_actor_token=x_actor_token,
         )
-    return record
+        try:
+            record = approval_service.get_release(release_id, actor=actor)
+        except RepositoryPermissionError:
+            raise RepositoryPermissionError(
+                "Access denied or resource not found."
+            ) from None
+        if not record:
+            raise RepositoryPermissionError("Access denied or resource not found.")
+        return record
+    except Exception as err:
+        handle_approval_exception(err)
+        raise
 
 
 @router.get(
@@ -407,11 +544,23 @@ def get_release(release_id: str) -> ReleaseExecutionRecord:
     response_model=list[ReleaseExecutionRecord],
     summary="List controlled release operations matching filter criteria",
 )
-def list_releases(
+async def list_releases(
     repository_id: Annotated[str | None, Query()] = None,
     release_status: Annotated[ReleaseStatus | None, Query(alias="status")] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
 ) -> list[ReleaseExecutionRecord]:
-    """List recorded release operations filtered by repository or execution status."""
-    return approval_service.list_releases(
-        repository_id=repository_id, status=release_status
-    )
+    """List recorded release operations authorized for the authenticated actor."""
+    try:
+        actor = await _authenticate_read_actor(
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+        )
+        return approval_service.list_releases(
+            repository_id=repository_id,
+            status=release_status,
+            actor=actor,
+        )
+    except Exception as err:
+        handle_approval_exception(err)
+        raise

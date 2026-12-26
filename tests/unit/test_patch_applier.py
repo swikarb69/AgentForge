@@ -159,7 +159,7 @@ def test_apply_unified_diff(tmp_path: Path) -> None:
     assert (ws / "service.py").read_text(
         encoding="utf-8"
     ) == "line1\nline2_modified\nline3\n"
-    assert (ws / "created.py").read_text(encoding="utf-8") == "new_line_1\nnew_line_2"
+    assert (ws / "created.py").read_text(encoding="utf-8") == "new_line_1\nnew_line_2\n"
 
 
 def test_apply_from_generation_result(tmp_path: Path) -> None:

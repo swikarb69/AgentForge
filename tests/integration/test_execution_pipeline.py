@@ -43,7 +43,7 @@ def test_scenario_1_end_to_end_verification_pass() -> None:
     diff_text = (
         "--- a/app/main.py\n"
         "+++ b/app/main.py\n"
-        "@@ -4,3 +4,3 @@\n"
+        "@@ -4,2 +4,2 @@\n"
         " def main() -> None:\n"
         '-    print("Sample Project Running")\n'
         '+    print("Sample Project Running Verified")\n'
@@ -97,7 +97,7 @@ def test_scenario_2_end_to_end_test_failure() -> None:
         patch_content=(
             "--- a/app/main.py\n"
             "+++ b/app/main.py\n"
-            "@@ -4,3 +4,3 @@\n"
+            "@@ -4,2 +4,2 @@\n"
             " def main() -> None:\n"
             '-    print("Sample Project Running")\n'
             '+    print("Sample Project Failure")\n'
@@ -145,7 +145,7 @@ def test_scenario_3_api_endpoints() -> None:
             "patch_content": (
                 "--- a/app/main.py\n"
                 "+++ b/app/main.py\n"
-                "@@ -4,3 +4,3 @@\n"
+                "@@ -4,2 +4,2 @@\n"
                 " def main() -> None:\n"
                 '-    print("Sample Project Running")\n'
                 '+    print("Sample Project Running Verified")\n'

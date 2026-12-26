@@ -1,11 +1,15 @@
 """Bounded source context builder for code generation."""
 
-import fnmatch
 import hashlib
 from pathlib import Path
 from typing import Any
 
 from backend.app.core.config import settings
+from backend.app.core.paths import (
+    PathValidationError,
+    is_protected_path,
+    validate_repo_relative_path,
+)
 from backend.app.generation.models import FileContext, SourceContext
 from backend.app.planning.models import ChangeType, ImplementationPlan
 
@@ -29,39 +33,12 @@ class SourceContextBuilder:
         )
 
     def _normalize_path(self, path: str | Path) -> str:
-        """Normalize repository-relative path to forward slashes."""
-        return str(path).strip().replace("\\", "/").lstrip("/")
+        """Normalize repository-relative separators while preserving leading roots."""
+        return str(path).strip().replace("\\", "/")
 
     def _is_protected(self, normalized_path: str | Path) -> bool:
         """Check if relative path matches any protected path pattern."""
-        lower_path = str(normalized_path).strip().replace("\\", "/").lstrip("/").lower()
-        if not lower_path:
-            return False
-        parts = lower_path.split("/")
-        file_name = parts[-1]
-
-        for protected in self.protected_paths:
-            prot_clean = str(protected).strip().replace("\\", "/").lstrip("/").lower()
-            if not prot_clean:
-                continue
-
-            if "/" in prot_clean:
-                if fnmatch.fnmatch(lower_path, prot_clean):
-                    return True
-                if any(
-                    fnmatch.fnmatch("/".join(parts[i:]), prot_clean)
-                    for i in range(len(parts))
-                ):
-                    return True
-            else:
-                if fnmatch.fnmatch(file_name, prot_clean):
-                    return True
-                if any(fnmatch.fnmatch(part, prot_clean) for part in parts):
-                    return True
-                if fnmatch.fnmatch(lower_path, prot_clean):
-                    return True
-
-        return False
+        return is_protected_path(normalized_path, protected_paths=self.protected_paths)
 
     def build_context(
         self,
@@ -149,28 +126,21 @@ class SourceContextBuilder:
             )
 
         # 4. Process each authorized target file
-        for norm_path, entry in authorized_entries.items():
+        for raw_entry_path, entry in authorized_entries.items():
             change_type = entry["change_type"]
             symbols = sorted(entry["symbols"])
 
-            # Validate path safety
-            if ":" in norm_path:
-                errors.append(f"Drive-qualified paths are prohibited: '{norm_path}'")
-                continue
-            if ".." in norm_path.split("/"):
-                errors.append(f"Path traversal ('..') is prohibited: '{norm_path}'")
-                continue
-
-            if self._is_protected(norm_path):
-                errors.append(f"Target file '{norm_path}' is a protected path")
+            try:
+                norm_path = validate_repo_relative_path(
+                    raw_entry_path,
+                    repo_root=resolved_repo_root,
+                    protected_paths=self.protected_paths,
+                )
+            except PathValidationError as err:
+                errors.append(str(err))
                 continue
 
             target_abs = (resolved_repo_root / norm_path).resolve()
-            try:
-                target_abs.relative_to(resolved_repo_root)
-            except ValueError:
-                errors.append(f"Target file '{norm_path}' escapes repository boundary")
-                continue
 
             # Read or initialize file context
             if change_type == ChangeType.CREATE:
@@ -242,19 +212,18 @@ class SourceContextBuilder:
 
         # 5. Collect bounded reference files (e.g. existing relevant tests)
         for raw_ref in plan.test_plan.existing_tests:
-            norm_ref = self._normalize_path(raw_ref)
-            if not norm_ref or norm_ref in target_files:
+            try:
+                norm_ref = validate_repo_relative_path(
+                    raw_ref,
+                    repo_root=resolved_repo_root,
+                    protected_paths=self.protected_paths,
+                )
+            except PathValidationError:
                 continue
-            if ":" in norm_ref or ".." in norm_ref.split("/"):
-                continue
-            if self._is_protected(norm_ref):
+            if norm_ref in target_files:
                 continue
 
             ref_abs = (resolved_repo_root / norm_ref).resolve()
-            try:
-                ref_abs.relative_to(resolved_repo_root)
-            except ValueError:
-                continue
 
             if ref_abs.exists() and ref_abs.is_file():
                 try:

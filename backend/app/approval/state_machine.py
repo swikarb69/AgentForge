@@ -1,5 +1,6 @@
 """State machine and lifecycle management for approval requests."""
 
+import hmac
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -139,20 +140,24 @@ class ApprovalStateMachine:
         current_plan_hash: str | None = None,
     ) -> bool:
         """Verify candidate artifacts match the bound hashes; invalidate if altered."""
+        if not request.verify_binding_seal():
+            raise ArtifactMismatchError(
+                "Approval request artifact_binding seal is invalid or tampered."
+            )
         binding = request.artifact_binding
         norm_patch = current_patch_hash.strip().lower()
-        patch_matches = norm_patch == binding.patch_hash.lower()
+        patch_matches = hmac.compare_digest(norm_patch, binding.patch_hash.lower())
 
         review_matches = True
         if current_review_hash is not None and binding.review_hash is not None:
-            review_matches = (
-                current_review_hash.strip().lower() == binding.review_hash.lower()
+            review_matches = hmac.compare_digest(
+                current_review_hash.strip().lower(), binding.review_hash.lower()
             )
 
         plan_matches = True
         if current_plan_hash is not None and binding.plan_hash is not None:
-            plan_matches = (
-                current_plan_hash.strip().lower() == binding.plan_hash.lower()
+            plan_matches = hmac.compare_digest(
+                current_plan_hash.strip().lower(), binding.plan_hash.lower()
             )
 
         all_matched = patch_matches and review_matches and plan_matches
@@ -204,23 +209,56 @@ class ApprovalStateMachine:
                 f"'{request.status.value}'."
             )
 
-        # 3. Check artifact binding matching in decision
+        # 3. Verify binding seal and cryptographic artifact match in decision
+        if not request.verify_binding_seal():
+            raise ArtifactMismatchError(
+                "Approval request artifact_binding integrity seal failed."
+            )
+
+        if (
+            decision.outcome == DecisionOutcome.APPROVED
+            and not decision.associated_patch_hash
+        ):
+            raise ArtifactMismatchError(
+                "Approval decision must include associated_patch_hash matching the "
+                "bound patch artifact."
+            )
+
         if decision.associated_patch_hash is not None:
-            if (
-                decision.associated_patch_hash.strip().lower()
-                != request.artifact_binding.patch_hash.lower()
+            if not hmac.compare_digest(
+                decision.associated_patch_hash.strip().lower(),
+                request.artifact_binding.patch_hash.lower(),
             ):
                 raise ArtifactMismatchError(
                     "Decision patch hash does not match request bound patch hash."
                 )
 
         if (
+            decision.associated_artifact_id is not None
+            and request.artifact_binding.artifact_id is not None
+            and decision.associated_artifact_id.strip()
+            != request.artifact_binding.artifact_id.strip()
+        ):
+            raise ArtifactMismatchError(
+                "Decision artifact_id does not match request bound artifact_id."
+            )
+
+        if (
+            decision.associated_artifact_version is not None
+            and decision.associated_artifact_version
+            != request.artifact_binding.artifact_version
+        ):
+            raise ArtifactMismatchError(
+                "Decision artifact_version does not match bound artifact_version."
+            )
+
+        if (
             decision.associated_review_hash is not None
             and request.artifact_binding.review_hash is not None
         ):
-            if (
-                decision.associated_review_hash.strip().lower()
-                != request.artifact_binding.review_hash.lower()
+            if not hmac.compare_digest(
+                decision.associated_review_hash.strip().lower(),
+                request.artifact_binding.review_hash.lower(),
             ):
                 raise ArtifactMismatchError(
                     "Decision review hash does not match request bound review hash."

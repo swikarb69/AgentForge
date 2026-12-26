@@ -39,6 +39,10 @@ from backend.app.approval.identity import (
     RepositoryPermission,
     UserIdentity,
 )
+from backend.app.approval.integrity import (
+    compute_patch_sha256,
+    verify_patch_integrity,
+)
 from backend.app.approval.models import (
     ApprovalAuditEvent,
     ApprovalDecision,
@@ -138,10 +142,12 @@ __all__ = [
     "UnauthorizedApproverError",
     "UserIdentity",
     "compute_event_hash",
+    "compute_patch_sha256",
     "evaluate_risk_level_from_review",
     "get_critical_policy",
     "get_default_policy",
     "get_high_risk_policy",
     "get_low_risk_policy",
     "policy_for_risk_level",
+    "verify_patch_integrity",
 ]

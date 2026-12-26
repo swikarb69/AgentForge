@@ -1,10 +1,19 @@
 """Secure patch and code changes application for isolated workspaces."""
 
-import fnmatch
 import hashlib
 from pathlib import Path
 
 from backend.app.core.config import settings
+from backend.app.core.diff import (
+    DiffFileChange,
+    DiffParseError,
+    apply_file_hunks,
+    parse_unified_diff,
+)
+from backend.app.core.paths import (
+    is_protected_path,
+    validate_repo_relative_path,
+)
 from backend.app.execution.models import PatchApplicationResult
 from backend.app.generation.models import GeneratedFileChange, GenerationResult
 from backend.app.planning.models import ChangeType
@@ -20,14 +29,7 @@ class PatchApplier:
 
     def is_protected_path(self, rel_path: str) -> bool:
         """Check if relative path matches any protected files/patterns."""
-        norm_path = rel_path.replace("\\", "/")
-        file_name = norm_path.split("/")[-1]
-        for pattern in self.protected_paths:
-            if fnmatch.fnmatch(file_name, pattern) or fnmatch.fnmatch(
-                norm_path, pattern
-            ):
-                return True
-        return False
+        return is_protected_path(rel_path, protected_paths=self.protected_paths)
 
     def validate_target_path(
         self,
@@ -37,33 +39,26 @@ class PatchApplier:
         """Validate target path is within workspace and not protected.
 
         Raises:
-            ValueError: If path is absolute, has drive letter, traverses out,
-                        or touches protected files.
+            ValueError: If path is empty, absolute, drive-qualified, traverses
+                        out, uses unsafe encodings/separators, or touches
+                        protected files.
         """
-        cleaned = relative_path.strip().replace("\\", "/")
-        if not cleaned:
+        raw = str(relative_path)
+        stripped = raw.strip()
+        if not stripped:
             raise ValueError("Target file path cannot be empty.")
-        if cleaned.startswith("/"):
+        if stripped.startswith("/") or stripped.startswith("\\"):
             raise ValueError(f"Path must be relative, not absolute: {relative_path}")
-        if ":" in cleaned:
-            raise ValueError(f"Drive-qualified paths are prohibited: {relative_path}")
-
-        parts = cleaned.split("/")
-        if ".." in parts:
-            raise ValueError(f"Path traversal ('..') is prohibited: {relative_path}")
-
-        if self.is_protected_path(cleaned):
-            raise ValueError(f"Modifying protected path is forbidden: {cleaned}")
+        if is_protected_path(stripped, protected_paths=self.protected_paths):
+            raise ValueError(f"Modifying protected path is forbidden: {stripped}")
 
         resolved_ws = workspace_path.resolve()
-        target_path = (resolved_ws / cleaned).resolve()
-
-        if not target_path.is_relative_to(resolved_ws):
-            raise ValueError(
-                f"Target file path escapes workspace boundary: {relative_path}"
-            )
-
-        return target_path
+        canonical = validate_repo_relative_path(
+            raw,
+            repo_root=resolved_ws,
+            protected_paths=self.protected_paths,
+        )
+        return (resolved_ws / canonical).resolve()
 
     def apply_file_changes(
         self,
@@ -176,76 +171,82 @@ class PatchApplier:
                 ],
             )
 
-        lines = patch_text.splitlines()
-        file_patches: list[list[str]] = []
-        current_patch: list[str] = []
+        if "\x00" in patch_text or "GIT binary patch" in patch_text:
+            return PatchApplicationResult(
+                success=False,
+                errors=["Binary or NUL-byte patches are prohibited."],
+            )
 
-        for line in lines:
-            if line.startswith("--- ") and current_patch:
-                file_patches.append(current_patch)
-                current_patch = [line]
-            else:
-                current_patch.append(line)
-        if current_patch:
-            file_patches.append(current_patch)
+        try:
+            parsed = parse_unified_diff(
+                patch_text,
+                allow_deletes=False,
+                allow_binary=False,
+            )
+        except DiffParseError as err:
+            err_msg = str(err)
+            if "protected path" in err_msg.lower():
+                return PatchApplicationResult(
+                    success=False,
+                    errors=[f"Modification of protected path is forbidden: {err_msg}"],
+                )
+            return PatchApplicationResult(
+                success=False,
+                errors=[f"Invalid or unsupported unified diff: {err_msg}"],
+            )
 
         applied_files: list[str] = []
         created_files: list[str] = []
         modified_files: list[str] = []
         errors: list[str] = []
 
-        for patch_chunk in file_patches:
-            header_old = next((ln for ln in patch_chunk if ln.startswith("--- ")), None)
-            header_new = next((ln for ln in patch_chunk if ln.startswith("+++ ")), None)
-
-            if not header_old or not header_new:
-                continue
-
-            old_file = header_old[4:].strip().split("\t")[0]
-            new_file = header_new[4:].strip().split("\t")[0]
-
-            is_creation = old_file == "/dev/null" or old_file.endswith("/dev/null")
-            target_rel = new_file.removeprefix("b/").removeprefix("./")
-
+        # Validate every target path (protected paths & traversal) before writing
+        validated_targets: list[tuple[DiffFileChange, Path]] = []
+        for file_change in parsed.files:
+            target_rel = file_change.path
             try:
                 dest = self.validate_target_path(ws_path, target_rel)
             except ValueError as err:
                 errors.append(str(err))
                 continue
+            validated_targets.append((file_change, dest))
 
-            if is_creation:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                # Collect added lines from hunks
-                added_content = [
-                    ln[1:]
-                    for ln in patch_chunk
-                    if ln.startswith("+") and not ln.startswith("+++ ")
-                ]
-                dest.write_text("\n".join(added_content), encoding="utf-8")
-                created_files.append(target_rel)
-                applied_files.append(target_rel)
+        if errors:
+            return PatchApplicationResult(success=False, errors=errors)
+
+        for file_change, dest in validated_targets:
+            target_rel = file_change.path
+
+            if file_change.change_type == ChangeType.CREATE:
+                base_text: str | None = None
+                if dest.exists():
+                    errors.append(
+                        f"Target file already exists for creation: {target_rel}"
+                    )
+                    continue
             else:
                 if not dest.exists():
                     errors.append(f"Target file for diff not found: {target_rel}")
                     continue
+                base_text = dest.read_text(encoding="utf-8")
 
-                raw_orig = dest.read_text(encoding="utf-8")
-                had_trailing_newline = raw_orig.endswith("\n")
-                original_content = raw_orig.splitlines()
-                # Parse and apply hunks
-                new_content_lines, apply_err = self._apply_hunks(
-                    original_content, patch_chunk
-                )
-                if apply_err:
-                    errors.append(f"Diff hunk conflict in {target_rel}: {apply_err}")
-                    continue
+            try:
+                new_text = apply_file_hunks(base_text, file_change)
+            except DiffParseError as err:
+                errors.append(f"Diff hunk conflict in {target_rel}: {err}")
+                continue
 
-                new_text = "\n".join(new_content_lines)
-                if had_trailing_newline:
-                    new_text += "\n"
-                dest.write_text(new_text, encoding="utf-8")
+            if new_text is None:
+                errors.append(f"File deletion is prohibited: {target_rel}")
+                continue
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(new_text, encoding="utf-8")
+            applied_files.append(target_rel)
+            if file_change.change_type == ChangeType.CREATE:
+                created_files.append(target_rel)
+            else:
                 modified_files.append(target_rel)
-                applied_files.append(target_rel)
 
         return PatchApplicationResult(
             success=len(errors) == 0,

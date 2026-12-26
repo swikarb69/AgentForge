@@ -1,5 +1,6 @@
 """Policy definitions and evaluation engine for human approvals."""
 
+import hmac
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -234,8 +235,14 @@ class ApprovalPolicyEvaluator:
 
         participating = list(latest_by_actor.keys())
 
-        # Check for active blockers
+        # Check for active blockers or tampered binding seal
         is_blocked = False
+        if not request.verify_binding_seal():
+            is_blocked = True
+            violations.append(
+                "Artifact binding integrity seal is invalid or has been modified "
+                "after request creation."
+            )
         if request.blocking_reasons and policy.block_on_critical_findings:
             is_blocked = True
             violations.extend(request.blocking_reasons)
@@ -272,6 +279,43 @@ class ApprovalPolicyEvaluator:
                 violations.append(
                     f"Approval by '{actor_id}' discarded due to role "
                     f"'{d.actor_role.value}'."
+                )
+                continue
+
+            # Cryptographic binding verification on every active approval
+            bound_patch_hash = request.artifact_binding.patch_hash.strip().lower()
+            if not d.associated_patch_hash:
+                violations.append(
+                    f"Approval by '{actor_id}' discarded: "
+                    "missing associated_patch_hash."
+                )
+                continue
+            if not hmac.compare_digest(
+                d.associated_patch_hash.strip().lower(), bound_patch_hash
+            ):
+                violations.append(
+                    f"Approval by '{actor_id}' discarded: associated_patch_hash "
+                    "does not match bound artifact."
+                )
+                continue
+            if (
+                request.artifact_binding.artifact_id is not None
+                and d.associated_artifact_id is not None
+                and d.associated_artifact_id.strip()
+                != request.artifact_binding.artifact_id.strip()
+            ):
+                violations.append(
+                    f"Approval by '{actor_id}' discarded: associated_artifact_id "
+                    "does not match bound artifact."
+                )
+                continue
+            if (
+                d.associated_artifact_version is not None
+                and d.associated_artifact_version
+                != request.artifact_binding.artifact_version
+            ):
+                violations.append(
+                    f"Approval by '{actor_id}' discarded: artifact version mismatch."
                 )
                 continue
 

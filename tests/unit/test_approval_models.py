@@ -155,9 +155,23 @@ def test_approval_decision_valid() -> None:
         actor_id="human_approver_1",
         actor_role=ApprovalRole.APPROVER,
         outcome=DecisionOutcome.APPROVED,
+        associated_patch_hash=VALID_HASH_A,
     )
     assert decision.outcome == DecisionOutcome.APPROVED
     assert decision.reason is None
+
+
+def test_approval_decision_approved_requires_patch_hash() -> None:
+    """Test that APPROVED decisions reject missing associated_patch_hash."""
+    with pytest.raises(ValueError, match="non-null associated_patch_hash"):
+        ApprovalDecision(
+            decision_id="dec_no_hash",
+            approval_id="appr_01",
+            actor_id="human_approver_1",
+            actor_role=ApprovalRole.APPROVER,
+            outcome=DecisionOutcome.APPROVED,
+            associated_patch_hash=None,
+        )
 
 
 def test_approval_decision_requires_reason_for_negative_outcomes() -> None:
@@ -242,6 +256,7 @@ def test_policy_evaluator_single_approval_satisfaction() -> None:
         actor_id="lead_eng",
         actor_role=ApprovalRole.APPROVER,
         outcome=DecisionOutcome.APPROVED,
+        associated_patch_hash=req.artifact_binding.patch_hash,
     )
     res = evaluator.evaluate(req, candidate_decision=decision)
     assert res.is_approved is True
@@ -261,6 +276,7 @@ def test_policy_evaluator_multi_approver_requirement() -> None:
         actor_id="eng_1",
         actor_role=ApprovalRole.APPROVER,
         outcome=DecisionOutcome.APPROVED,
+        associated_patch_hash=req.artifact_binding.patch_hash,
     )
     req.decisions.append(d1)
     res = evaluator.evaluate(req)
@@ -275,6 +291,7 @@ def test_policy_evaluator_multi_approver_requirement() -> None:
         actor_id="eng_2",
         actor_role=ApprovalRole.ADMIN,
         outcome=DecisionOutcome.APPROVED,
+        associated_patch_hash=req.artifact_binding.patch_hash,
     )
     res2 = evaluator.evaluate(req, candidate_decision=d2)
     assert res2.is_approved is True
@@ -293,6 +310,7 @@ def test_policy_evaluator_separation_of_duties_enforcement() -> None:
         actor_id="engineer_alice",
         actor_role=ApprovalRole.APPROVER,
         outcome=DecisionOutcome.APPROVED,
+        associated_patch_hash=req.artifact_binding.patch_hash,
     )
     with pytest.raises(SeparationOfDutiesError, match="separation of duties"):
         evaluator.evaluate(req, candidate_decision=self_decision)
@@ -314,6 +332,7 @@ def test_policy_evaluator_allow_self_approval_override() -> None:
         actor_id="solo_dev",
         actor_role=ApprovalRole.APPROVER,
         outcome=DecisionOutcome.APPROVED,
+        associated_patch_hash=req.artifact_binding.patch_hash,
     )
     res = evaluator.evaluate(req, candidate_decision=decision)
     assert res.is_approved is True
@@ -331,6 +350,7 @@ def test_policy_evaluator_unauthorized_role_rejection() -> None:
         actor_id="reviewer_bob",
         actor_role=ApprovalRole.REVIEWER,
         outcome=DecisionOutcome.APPROVED,
+        associated_patch_hash=req.artifact_binding.patch_hash,
     )
     with pytest.raises(UnauthorizedApproverError, match="not among required"):
         evaluator.evaluate(req, candidate_decision=reviewer_decision)
@@ -347,6 +367,7 @@ def test_policy_evaluator_rejection_and_changes_priority() -> None:
         actor_id="eng_1",
         actor_role=ApprovalRole.APPROVER,
         outcome=DecisionOutcome.APPROVED,
+        associated_patch_hash=req.artifact_binding.patch_hash,
     )
     d2 = ApprovalDecision(
         decision_id="dec_02",
@@ -378,6 +399,7 @@ def test_policy_evaluator_blocks_on_critical_findings() -> None:
         actor_id="eng_1",
         actor_role=ApprovalRole.APPROVER,
         outcome=DecisionOutcome.APPROVED,
+        associated_patch_hash=req.artifact_binding.patch_hash,
     )
     req.decisions.append(d1)
 

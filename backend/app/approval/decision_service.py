@@ -52,6 +52,8 @@ class ApprovalDecisionService:
         reason: str | None = None,
         associated_patch_hash: str | None = None,
         associated_review_hash: str | None = None,
+        associated_artifact_id: str | None = None,
+        associated_artifact_version: int | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> ApprovalRequest:
         """Submit an approval decision, evaluate policy, and log audit trail."""
@@ -59,6 +61,14 @@ class ApprovalDecisionService:
 
         # 1. Enforce authorization
         self.auth_engine.enforce_can_decide(actor, request, outcome)
+
+        if outcome == DecisionOutcome.APPROVED and (
+            associated_patch_hash is None or not associated_patch_hash.strip()
+        ):
+            raise ArtifactMismatchError(
+                "An APPROVED decision must supply associated_patch_hash matching "
+                "the inspected artifact binding."
+            )
 
         # 2. Select actor role
         effective_role = self._select_actor_role(actor, request)
@@ -74,6 +84,14 @@ class ApprovalDecisionService:
             reason=reason,
             associated_patch_hash=associated_patch_hash,
             associated_review_hash=associated_review_hash,
+            associated_artifact_id=(
+                associated_artifact_id or request.artifact_binding.artifact_id
+            ),
+            associated_artifact_version=(
+                associated_artifact_version
+                if associated_artifact_version is not None
+                else request.artifact_binding.artifact_version
+            ),
             metadata=metadata or {},
         )
 
@@ -81,6 +99,7 @@ class ApprovalDecisionService:
 
         # 4. Apply via deterministic state machine
         updated_request = self.state_machine.apply_decision(request, decision)
+        self.request_service.persist_request(updated_request)
 
         # 5. Record tamper-evident audit event
         self.audit_store.append_event(
@@ -93,13 +112,16 @@ class ApprovalDecisionService:
             artifact_hashes={
                 "patch_hash": request.artifact_binding.patch_hash,
                 "review_hash": request.artifact_binding.review_hash,
+                "artifact_id": request.artifact_binding.artifact_id,
                 "decision_patch_hash": associated_patch_hash,
                 "decision_review_hash": associated_review_hash,
             },
             correlation_id=decision_id,
             metadata={
+                "repository_id": request.repository_id,
                 "actor_role": effective_role.value,
                 "outcome": outcome.value,
+                "artifact_id": request.artifact_binding.artifact_id,
             },
         )
 
@@ -136,6 +158,7 @@ class ApprovalDecisionService:
         updated_request = self.state_machine.apply_decision(
             request, revocation_decision
         )
+        self.request_service.persist_request(updated_request)
 
         # Audit event
         self.audit_store.append_event(
@@ -179,6 +202,7 @@ class ApprovalDecisionService:
             )
             return request, False
         except ArtifactMismatchError as err:
+            self.request_service.persist_request(request)
             # Audit invalidation event
             effective_reason = (
                 reason or f"Material change detected during integrity check: {err}"
