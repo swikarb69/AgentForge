@@ -65,6 +65,10 @@
         "description": "Authenticated AgentForge requester (least privilege; requires explicit repo ACLs)"
       },
       {
+        "name": "requester",
+        "description": "Explicit AgentForge requester role (least privilege; requires explicit repo ACLs)"
+      },
+      {
         "name": "reviewer",
         "description": "Code reviewer role (requires explicit repo ACLs)"
       },
@@ -112,7 +116,7 @@
         "use.refresh.tokens": "true"
       },
       "defaultClientScopes": [
-        "openid",
+        "basic",
         "profile",
         "email",
         "roles"
@@ -144,6 +148,19 @@
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": false,
       "fullScopeAllowed": false
+    }
+  ],
+  "scopeMappings": [
+    {
+      "client": "agentforge-web",
+      "roles": [
+        "user",
+        "requester",
+        "reviewer",
+        "approver",
+        "operator",
+        "administrator"
+      ]
     }
   ]
 }

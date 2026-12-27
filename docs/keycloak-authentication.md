@@ -8,8 +8,8 @@
 | `(issuer, subject)` SQLite identity mapping & migrations | **Implemented & Tested Locally** | Unit tests for forward/rollback migrations, account linking, disablement, legacy preservation |
 | Least-privilege role mapping & invariant enforcement | **Implemented & Tested Locally** | Unit & API tests verifying no privilege escalation, no admin release bypass, separation of duties |
 | FastAPI BFF OIDC endpoints (`/api/v1/auth/*`) | **Implemented & Tested Locally** | PKCE S256, Login CSRF state cookie binding, HttpOnly cookies, CSRF header/origin checks, open-redirect blocking |
-| Keycloak realm template (`deploy/keycloak/agentforge-realm.json`) | **Implemented (Template)** | Static structure reviewed; **not yet imported or executed against a live Keycloak container** |
-| Local Compose dev override (`docker-compose.keycloak.yml`) | **Implemented (Unverified Runtime)** | Docker daemon was unavailable during implementation; **live container startup & live Keycloak flow remain outstanding** |
+| Keycloak realm config (`deploy/keycloak/agentforge-realm.json`) | **Verified Locally (Keycloak 26.1.4)** | Realm import verified against live Keycloak `26.1.4`; ID & access tokens emit `sub`, `aud=agentforge-api`, and explicit `realm_access.roles` (`basic` scope + `scopeMappings`, `fullScopeAllowed=false`, `sslRequired="external"`). Production realm provisioning remains outstanding |
+| Live local Keycloak `26.1.4` runtime (`docker-compose.keycloak.yml` + local HTTPS test harness) | **Verified Locally (Isolated Test Scope)** | Live HTTPS integration verified PKCE `S256` login/callback, BFF session lifecycle (creation, persistence, logout, external-identity unlink revocation), negative JWT/auth rejections, repository ACL boundaries, and JWKS cache outage/recovery. Limitation: enabling TLS directly on Keycloak switches management port `9000` to HTTPS, so the plain-HTTP `/dev/tcp/127.0.0.1/9000` Compose healthcheck requires reverse-proxy TLS termination or an HTTPS probe |
 | React / Vite frontend (`agentforge-web` UI) | **Not Present in Repository** | No frontend codebase exists yet in `AgentForge`; backend BFF routes and Keycloak client definitions are prepared for frontend integration |
 | Keycloak SMTP / Live Password Reset / Live MFA | **Not Tested Live** | Configured in realm JSON policy only; requires live Keycloak + SMTP configuration before claiming operational delivery |
 
@@ -93,8 +93,13 @@ Keycloak `realm_access.roles` are mapped conservatively:
 
 - **Realm:** `agentforge`
 - **Clients:**
-  - `agentforge-web`: Confidential client, Authorization Code Flow enabled, **PKCE `S256` enforced**, Implicit Flow disabled, Direct Access Grants (password grant) disabled, `oidc-audience-mapper` adds `agentforge-api` to access tokens only.
+  - `agentforge-web`: Confidential client, Authorization Code Flow enabled, **PKCE `S256` enforced**, Implicit Flow disabled, Direct Access Grants (password grant) disabled, `defaultClientScopes` includes `basic` (providing Keycloak 26's required `sub` mapper), `profile`, `email`, and `roles`, `fullScopeAllowed=false` with explicit least-privilege `scopeMappings` restricted to `user`, `requester`, `reviewer`, `approver`, `operator`, and `administrator`, plus `oidc-audience-mapper` adding `agentforge-api` to access tokens only.
   - `agentforge-api`: Bearer-only resource server target (`standardFlowEnabled=false`, `implicitFlowEnabled=false`, `directAccessGrantsEnabled=false`).
+
+### Local HTTP vs. Production TLS Cookie Policy (`sslRequired`)
+- `deploy/keycloak/agentforge-realm.json` keeps `"sslRequired": "external"` so imported production realms enforce HTTPS strictly.
+- Under local HTTP (`start-dev --http-enabled=true`), Keycloak 26.1.4 marks its auth-session cookies (`AUTH_SESSION_ID`, `KC_AUTH_SESSION_HASH`, `KC_RESTART`) as `Secure` and `SameSite=None` (even if `sslRequired=NONE` is toggled at runtime). Modern Chromium/Firefox browsers allow `http://localhost` as a trustworthy origin, whereas strict HTTP clients (e.g., `httpx`, `curl`) drop `Secure` cookies over `http://` (`cookie_not_found`).
+- **Required approach for full non-browser / strict HTTP TLS parity:** Terminate local HTTPS in front of Keycloak (or enable Keycloak HTTPS with a locally trusted development certificate) so `https://localhost` preserves `Secure` cookies without weakening `sslRequired: "external"` or `BFF_COOKIE_SECURE=true`. Never enable `OIDC_ALLOW_INSECURE_HTTP=true` or `BFF_COOKIE_SECURE=false` in production.
 - **Account Lifecycle Policies Configured in Realm JSON:**
   - Mandatory email verification (`verifyEmail=true`)
   - Brute-force protection (`failureFactor=5`, progressive wait)
@@ -121,6 +126,8 @@ Start locally (when Docker daemon is running):
 ```powershell
 docker compose -f docker-compose.yml -f docker-compose.keycloak.yml up -d
 ```
+
+- **Healthcheck limitation with direct Keycloak TLS:** `docker-compose.keycloak.yml` runs Keycloak on HTTP (`--http-enabled=true`) and probes `http://127.0.0.1:9000/health/ready` via `/dev/tcp`. If direct Keycloak TLS (`KC_HTTPS_CERTIFICATE_FILE`) is enabled for strict non-browser testing, management port `9000` also speaks HTTPS and reports `unhealthy` under the plain-HTTP probe unless TLS is terminated by a reverse proxy or the healthcheck is updated for HTTPS.
 
 Create local dev users through Keycloak Admin Console or `kcadm.sh` after startup — no hardcoded user passwords exist in `deploy/keycloak/agentforge-realm.json`.
 
@@ -188,4 +195,4 @@ Production deployments MUST provide:
 1. Provision production Keycloak 26.x cluster behind HTTPS with external PostgreSQL and backups.
 2. Configure production SMTP relay in Keycloak for email verification and password reset, then run live tests.
 3. Implement React/Vite SPA frontend (`agentforge-web` UI) wired to BFF endpoints (`/api/v1/auth/login`, `/logout`, `/me`, `X-CSRF-Token`).
-4. Run Docker Compose live integration verification (`docker-compose.keycloak.yml`) in an environment with a running Docker daemon.
+4. Provision and verify the production Keycloak/PostgreSQL cluster, production SMTP delivery, and real-browser UI authentication behind reverse-proxy TLS termination (local non-browser Keycloak `26.1.4` TLS integration testing passed; production deployment remains unverified).

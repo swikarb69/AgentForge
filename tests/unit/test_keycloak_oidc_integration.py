@@ -1701,3 +1701,105 @@ def test_oidc_enforces_auth_nonprod_and_case_insensitive_bearer(
             ).status_code
             == 401
         )
+
+
+def test_keycloak_realm_configuration_security_and_scopes() -> None:
+    """Verify deploy/keycloak/agentforge-realm.json security, sub scope & roles."""
+    from backend.app.approval.oidc import KEYCLOAK_ROLE_MAPPING
+
+    realm_path = Path("deploy/keycloak/agentforge-realm.json")
+    realm_doc = json.loads(realm_path.read_text(encoding="utf-8"))
+
+    assert realm_doc["realm"] == "agentforge"
+    assert realm_doc["enabled"] is True
+    # Production TLS enforcement must NEVER be disabled in committed realm config
+    assert realm_doc["sslRequired"] == "external"
+    assert "users" not in realm_doc
+
+    defined_roles = {r["name"] for r in realm_doc["roles"]["realm"]}
+    expected_roles = {
+        "user",
+        "requester",
+        "reviewer",
+        "approver",
+        "operator",
+        "administrator",
+    }
+    assert defined_roles == expected_roles
+    assert expected_roles.issubset(set(KEYCLOAK_ROLE_MAPPING.keys()))
+    # Default role assigned to newly created users must stay least-privilege 'user'
+    assert realm_doc.get("defaultRoles") == ["user"]
+
+    clients = {c["clientId"]: c for c in realm_doc["clients"]}
+    web_c = clients["agentforge-web"]
+    api_c = clients["agentforge-api"]
+
+    assert web_c["publicClient"] is False
+    assert web_c["bearerOnly"] is False
+    assert web_c["standardFlowEnabled"] is True
+    assert web_c["implicitFlowEnabled"] is False
+    assert web_c["directAccessGrantsEnabled"] is False
+    assert web_c["serviceAccountsEnabled"] is False
+    assert web_c["fullScopeAllowed"] is False
+    assert web_c["attributes"]["pkce.code.challenge.method"] == "S256"
+    assert "secret" not in web_c
+
+    assert web_c["redirectUris"] == [
+        "http://localhost:8000/api/v1/auth/callback",
+        "http://localhost:3000/auth/callback",
+    ]
+    assert all("*" not in u for u in web_c["redirectUris"])
+    # Restrict allowed web origins to exact local dev origins (never '*' or '+')
+    assert web_c["webOrigins"] == [
+        "http://localhost:8000",
+        "http://localhost:3000",
+    ]
+    assert all("*" not in o and o != "+" for o in web_c["webOrigins"])
+    assert "*" not in web_c["attributes"]["post.logout.redirect.uris"]
+
+    # Keycloak 26.1.4 'basic' scope provides 'sub'; 'roles' provides role claim mapper.
+    # Exact match prevents unintended default scopes from leaking extra claims.
+    assert "basic" in web_c["defaultClientScopes"]
+    assert {"basic", "profile", "email", "roles"}.issubset(
+        set(web_c["defaultClientScopes"])
+    )
+    assert web_c["defaultClientScopes"] == ["basic", "profile", "email", "roles"]
+    mappers = {m["name"]: m for m in web_c["protocolMappers"]}
+    aud_cfg = mappers["agentforge-api-audience"]["config"]
+    assert aud_cfg["included.client.audience"] == "agentforge-api"
+    assert aud_cfg["access.token.claim"] == "true"
+    assert aud_cfg["id.token.claim"] == "false"
+
+    # Explicit least-privilege scope mappings must stay constrained to a single
+    # mapping for 'agentforge-web' and defined roles, with no clientScopeMappings.
+    raw_scope_mappings = realm_doc["scopeMappings"]
+    assert len(raw_scope_mappings) == 1
+    assert not realm_doc.get("clientScopeMappings")
+    scope_mappings = {m["client"]: set(m["roles"]) for m in raw_scope_mappings}
+    assert "agentforge-web" in scope_mappings
+    mapped_roles = scope_mappings["agentforge-web"]
+    assert mapped_roles == expected_roles
+    assert mapped_roles.issubset(defined_roles)
+
+    assert api_c["bearerOnly"] is True
+    assert api_c["standardFlowEnabled"] is False
+    assert api_c["implicitFlowEnabled"] is False
+    assert api_c["directAccessGrantsEnabled"] is False
+    assert api_c["fullScopeAllowed"] is False
+
+    # Production config rejects dev-only insecure HTTP/cookie settings
+    prod_insecure = Settings(
+        _env_file=None,
+        ENVIRONMENT="production",
+        API_KEY_AUTH_ENABLED=True,
+        API_KEY=SecretStr("prod-api-key"),
+        CORS_ORIGINS=["https://app.example.com"],
+        OIDC_ENABLED=True,
+        OIDC_ISSUER_URL="https://sso.example.com/realms/agentforge",
+        APP_PUBLIC_BASE_URL="https://app.example.com",
+        OIDC_ALLOW_INSECURE_HTTP=True,
+        BFF_COOKIE_SECURE=False,
+    )
+    errs = prod_insecure.validate_configuration()
+    assert any("OIDC_ALLOW_INSECURE_HTTP cannot be enabled" in e for e in errs)
+    assert any("BFF_COOKIE_SECURE must be true" in e for e in errs)
