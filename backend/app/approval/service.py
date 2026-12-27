@@ -18,6 +18,7 @@ from backend.app.approval.identity import (
     ProductionIdentityProvider,
     UserIdentity,
 )
+from backend.app.approval.identity_store import SqliteIdentityStore
 from backend.app.approval.models import (
     ApprovalPolicy,
     ApprovalRequest,
@@ -62,21 +63,27 @@ class ApprovalService:
         release_service: ControlledReleaseService | None = None,
         artifact_vault: SqliteArtifactVault | None = None,
         governance_store: SqliteGovernanceStore | None = None,
+        identity_store: SqliteIdentityStore | None = None,
     ) -> None:
         self._explicit_identity_provider = identity_provider
         self._default_test_provider: LocalTestIdentityProvider | None = (
             None
-            if settings.is_production
+            if (settings.is_production or settings.OIDC_ENABLED)
             else LocalTestIdentityProvider(populate_defaults=True)
         )
         self.artifact_vault = artifact_vault or SqliteArtifactVault()
+        self.identity_store = identity_store or SqliteIdentityStore(
+            vault=self.artifact_vault
+        )
+        self._default_prod_provider: ProductionIdentityProvider | None = None
         self.governance_store = governance_store or (
             request_service.governance_store
             if request_service and request_service.governance_store is not None
             else SqliteGovernanceStore(vault=self.artifact_vault)
         )
         self.auth_engine = auth_engine or AuthorizationEngine(
-            identity_provider=self.identity_provider
+            identity_provider=self.identity_provider,
+            identity_store=self.identity_store,
         )
         self.audit_store = audit_store or AuditTrailStore(
             governance_store=self.governance_store
@@ -127,8 +134,12 @@ class ApprovalService:
         """Resolve active identity provider, failing closed in production."""
         if self._explicit_identity_provider is not None:
             return self._explicit_identity_provider
-        if settings.is_production:
-            return ProductionIdentityProvider()
+        if settings.is_production or settings.OIDC_ENABLED:
+            if self._default_prod_provider is None:
+                self._default_prod_provider = ProductionIdentityProvider(
+                    identity_store=self.identity_store
+                )
+            return self._default_prod_provider
         if self._default_test_provider is None:
             self._default_test_provider = LocalTestIdentityProvider(
                 populate_defaults=True
@@ -161,6 +172,8 @@ class ApprovalService:
         metadata: dict[str, Any] | None = None,
     ) -> ApprovalRequest:
         """Create and register a new human approval request for a release candidate."""
+        self.auth_engine.enforce_can_request_approval(actor, repository_id)
+
         if artifact_binding.artifact_id is not None:
             self.artifact_vault.get_artifact(
                 repository_id=repository_id,

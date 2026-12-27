@@ -228,7 +228,10 @@ async def _resolve_actor(
     display_name: str,
     repository_id: str | None = None,
 ) -> UserIdentity:
-    """Safely resolve actor from identity provider or fallback to mock user."""
+    """Resolve actor from identity provider; fail closed in production/OIDC mode."""
+    from backend.app.approval.exceptions import IdentityVerificationError
+    from backend.app.core.config import settings
+
     actor: UserIdentity | None = None
     if identity_provider and hasattr(identity_provider, "get_identity"):
         try:
@@ -239,9 +242,17 @@ async def _resolve_actor(
                     actor = resolved
             elif isinstance(res, UserIdentity):
                 actor = res
-        except Exception:
+        except Exception as exc:
+            if settings.is_production or settings.OIDC_ENABLED:
+                raise IdentityVerificationError(
+                    f"Cannot resolve actor '{actor_id}' in production/OIDC mode."
+                ) from exc
             logger.debug("Failed resolving identity for '%s', using fallback", actor_id)
     if not actor:
+        if settings.is_production or settings.OIDC_ENABLED:
+            raise IdentityVerificationError(
+                f"Actor '{actor_id}' could not be verified by identity provider."
+            )
         repo_perms = (
             {repository_id: ["read", "write", "approve", "release"]}
             if repository_id

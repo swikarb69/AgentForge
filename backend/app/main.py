@@ -15,6 +15,7 @@ from starlette.responses import JSONResponse, Response
 
 from backend.app.api.routes import (
     approval,
+    auth,
     debugging,
     execution,
     generation,
@@ -40,6 +41,10 @@ PUBLIC_EXEMPT_PATHS: set[str] = {
     "/api/v1/version",
     "/api/v1/ready",
     "/api/v1/metrics",
+    "/api/v1/auth/login",
+    "/api/v1/auth/callback",
+    "/api/v1/auth/logout",
+    "/api/v1/auth/session",
     "/docs",
     "/redoc",
     "/openapi.json",
@@ -73,6 +78,17 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
+def _extract_bearer_token(auth_header: str | None) -> str | None:
+    """Extract a non-empty Bearer token using case-insensitive scheme matching."""
+    if not auth_header:
+        return None
+    parts = auth_header.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
 class APIKeyAuthMiddleware(BaseHTTPMiddleware):
     """Enforce API key authentication for protected endpoints when enabled."""
 
@@ -91,12 +107,63 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
         if _is_public_path(request.url.path):
             return await call_next(request)
 
+        api_key_fallback_allowed = (
+            settings.is_production or settings.API_KEY_AUTH_ENABLED
+        )
+
+        # If Keycloak OIDC is active, allow authenticated OIDC Bearer JWT or
+        # server-side BFF cookie sessions across protected routes in addition to
+        # valid service API keys.
+        if settings.OIDC_ENABLED:
+            auth_header = request.headers.get("authorization", "")
+            bearer_token = _extract_bearer_token(auth_header)
+            session_cookie = request.cookies.get(settings.BFF_COOKIE_NAME)
+            if bearer_token is not None or session_cookie:
+                try:
+                    actor = await auth.resolve_authenticated_actor(
+                        request,
+                        authorization=auth_header or None,
+                        x_actor_token=request.headers.get("x-actor-token"),
+                        x_csrf_token=request.headers.get("x-csrf-token"),
+                    )
+                    request.state.oidc_actor = actor
+                    return await call_next(request)
+                except Exception:
+                    # Reject invalid OIDC credentials cleanly unless a valid
+                    # gateway X-API-Key was explicitly provided alongside
+                    api_key_hdr = request.headers.get("x-api-key")
+                    configured_key = (
+                        settings.API_KEY.get_secret_value()
+                        if settings.API_KEY
+                        else None
+                    )
+                    if (
+                        not api_key_fallback_allowed
+                        or not api_key_hdr
+                        or not configured_key
+                        or not hmac.compare_digest(api_key_hdr, configured_key)
+                    ):
+                        return JSONResponse(
+                            status_code=401,
+                            content={
+                                "detail": (
+                                    "Invalid or missing authentication credentials"
+                                )
+                            },
+                            headers={"WWW-Authenticate": "Bearer"},
+                        )
+
+        if not api_key_fallback_allowed:
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Invalid or missing authentication credentials"},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
         # Extract API key from header: X-API-Key or Authorization Bearer
         api_key = request.headers.get("x-api-key")
         if not api_key:
-            auth_header = request.headers.get("authorization", "")
-            if auth_header.startswith("Bearer "):
-                api_key = auth_header[7:].strip()
+            api_key = _extract_bearer_token(request.headers.get("authorization", ""))
 
         configured_key = (
             settings.API_KEY.get_secret_value() if settings.API_KEY else None
@@ -176,6 +243,7 @@ app.add_middleware(
 )
 
 # Register API routers
+app.include_router(auth.router)
 app.include_router(repositories.router)
 app.include_router(issues.router)
 app.include_router(planning.router)

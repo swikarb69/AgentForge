@@ -537,10 +537,13 @@ class SqliteArtifactVault:
                 raise IdentityVerificationError(
                     f"Actor '{actor.actor_id}' is not authenticated."
                 )
-            # Only explicit system-level administrator role bypasses per-repo ACLs;
-            # all other roles (including APPROVER / RELEASE_OPERATOR) must hold
-            # explicit repository read permission. Empty mappings NEVER grant access.
-            if ApprovalRole.ADMIN not in actor.roles and not actor.has_repo_permission(
+            # Only non-OIDC system ADMIN bypasses per-repo ACLs; external OIDC
+            # identities (including Keycloak administrator) and all other roles
+            # must hold explicit repository read permission.
+            is_local_admin = (
+                actor.auth_provider != "keycloak" and ApprovalRole.ADMIN in actor.roles
+            )
+            if not is_local_admin and not actor.has_repo_permission(
                 clean_repo, RepositoryPermission.READ
             ):
                 raise RepositoryPermissionError(

@@ -1,0 +1,91 @@
+# ==============================================================================
+# AgentForge Local Keycloak Development Override
+# ==============================================================================
+# DEVELOPMENT ONLY:
+#   docker compose -f docker-compose.yml -f docker-compose.keycloak.yml up -d
+#
+# NEVER use `start-dev` or insecure HTTP issuers in production deployments.
+# Set required environment variables in local .env (never commit secrets):
+#   KC_DB_USER, KC_DB_PASSWORD, KEYCLOAK_ADMIN, KEYCLOAK_ADMIN_PASSWORD,
+#   OIDC_WEB_CLIENT_SECRET
+# ==============================================================================
+
+services:
+  keycloak-postgres:
+    image: postgres:16.8-alpine
+    container_name: agentforge-keycloak-postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=keycloak
+      - POSTGRES_USER=${KC_DB_USER:?KC_DB_USER must be set for local Keycloak DB}
+      - POSTGRES_PASSWORD=${KC_DB_PASSWORD:?KC_DB_PASSWORD must be set for local Keycloak DB}
+    volumes:
+      - keycloak-postgres-data:/var/lib/postgresql/data
+    networks:
+      - keycloak-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${KC_DB_USER:-keycloak} -d keycloak"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    security_opt:
+      - no-new-privileges:true
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.1.4
+    container_name: agentforge-keycloak-dev
+    restart: unless-stopped
+    command:
+      - start-dev
+      - --import-realm
+      - --health-enabled=true
+      - --http-enabled=true
+      - --hostname-strict=false
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - KC_DB=postgres
+      - KC_DB_URL=jdbc:postgresql://keycloak-postgres:5432/keycloak
+      - KC_DB_USERNAME=${KC_DB_USER:?KC_DB_USER must be set for local Keycloak DB}
+      - KC_DB_PASSWORD=${KC_DB_PASSWORD:?KC_DB_PASSWORD must be set for local Keycloak DB}
+      - KEYCLOAK_ADMIN=${KEYCLOAK_ADMIN:?KEYCLOAK_ADMIN must be set for local dev}
+      - KEYCLOAK_ADMIN_PASSWORD=${KEYCLOAK_ADMIN_PASSWORD:?KEYCLOAK_ADMIN_PASSWORD must be set for local dev}
+    volumes:
+      - ./deploy/keycloak/agentforge-realm.json:/opt/keycloak/data/import/agentforge-realm.json:ro
+    depends_on:
+      keycloak-postgres:
+        condition: service_healthy
+    networks:
+      - keycloak-internal
+      - default
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && echo -e 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && grep -q '200 OK' <&3"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 12
+    security_opt:
+      - no-new-privileges:true
+
+  agentforge:
+    environment:
+      - OIDC_ENABLED=true
+      - OIDC_ISSUER_URL=http://localhost:8080/realms/agentforge
+      - OIDC_DISCOVERY_URL=http://keycloak:8080/realms/agentforge/.well-known/openid-configuration
+      - OIDC_AUDIENCE=agentforge-api
+      - OIDC_WEB_CLIENT_ID=agentforge-web
+      - OIDC_WEB_CLIENT_SECRET=${OIDC_WEB_CLIENT_SECRET:-}
+      - OIDC_ALLOW_INSECURE_HTTP=true
+      - BFF_COOKIE_SECURE=false
+    depends_on:
+      keycloak:
+        condition: service_healthy
+
+networks:
+  keycloak-internal:
+    name: keycloak-internal
+    internal: true
+
+volumes:
+  keycloak-postgres-data:
+    name: keycloak-postgres-data

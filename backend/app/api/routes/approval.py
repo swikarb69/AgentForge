@@ -2,7 +2,7 @@
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Header, HTTPException, Query, status
+from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
 from backend.app.approval.audit import AuditEventRecord
@@ -170,12 +170,18 @@ def handle_approval_exception(err: Exception) -> None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=safe_detail)
     if isinstance(err, ReleaseConflictError):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=safe_detail)
+    if isinstance(err, IdentityVerificationError):
+        # Return HTTP 401 without leaking internal token/JWKS validation specifics
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required or invalid credentials.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     if isinstance(
         err,
         (
             SeparationOfDutiesError,
             UnauthorizedApproverError,
-            IdentityVerificationError,
             RepositoryPermissionError,
             ReleaseAuthorizationError,
         ),
@@ -210,6 +216,57 @@ def handle_approval_exception(err: Exception) -> None:
 # ============================================================================
 
 
+async def _authenticate_write_actor(
+    request: Request,
+    *,
+    body_token: str | None = None,
+    authorization: str | None = None,
+    x_actor_token: str | None = None,
+    x_csrf_token: str | None = None,
+) -> UserIdentity:
+    """Authenticate actor on POST routes via header/BFF session or test body token."""
+    from backend.app.api.routes.auth import resolve_authenticated_actor
+    from backend.app.core.config import settings
+
+    has_header_or_session = (
+        authorization is not None
+        or x_actor_token is not None
+        or getattr(request.state, "oidc_actor", None) is not None
+        or bool(request.cookies.get(settings.BFF_COOKIE_NAME))
+    )
+    if has_header_or_session:
+        actor = await resolve_authenticated_actor(
+            request,
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+            x_csrf_token=x_csrf_token,
+        )
+        # Check for conflicting body credential if supplied
+        cleaned_body = (body_token or "").strip()
+        if cleaned_body and cleaned_body not in ("header", "bff_session"):
+            bearer_raw = (
+                authorization.strip().split(None, 1)[1].strip()
+                if authorization and " " in authorization.strip()
+                else None
+            )
+            header_tok = bearer_raw or (
+                x_actor_token.strip() if x_actor_token else None
+            )
+            if header_tok is not None and header_tok != cleaned_body:
+                raise IdentityVerificationError(
+                    "Conflicting actor authentication credentials supplied."
+                )
+        return actor
+
+    if settings.is_production or settings.OIDC_ENABLED:
+        # In OIDC/production, caller must present real Bearer JWT or BFF session
+        if not body_token or not body_token.strip():
+            raise IdentityVerificationError("Authentication credentials are required.")
+        return await approval_service.authenticate_actor(body_token)
+
+    return await approval_service.authenticate_actor(body_token or "")
+
+
 @router.post(
     "/requests",
     response_model=ApprovalRequest,
@@ -218,10 +275,20 @@ def handle_approval_exception(err: Exception) -> None:
 )
 async def create_approval_request(
     payload: CreateApprovalRequestPayload,
+    request: Request,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
+    x_csrf_token: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
 ) -> ApprovalRequest:
     """Register a new release candidate for human authorization and review."""
     try:
-        actor = await approval_service.authenticate_actor(payload.actor_token)
+        actor = await _authenticate_write_actor(
+            request,
+            body_token=payload.actor_token,
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+            x_csrf_token=x_csrf_token,
+        )
         return approval_service.create_approval_request(
             actor=actor,
             repository_id=payload.repository_id,
@@ -244,15 +311,26 @@ async def create_approval_request(
 
 
 async def _authenticate_read_actor(
+    request: Request | None = None,
     authorization: str | None = None,
     x_actor_token: str | None = None,
 ) -> UserIdentity:
-    """Authenticate an actor for read requests strictly via request headers.
+    """Authenticate an actor for read requests strictly via headers or BFF cookie.
 
-    Only ``Authorization: Bearer <token>`` and ``X-Actor-Token`` headers are
-    accepted so actor credentials never appear in URL query strings or logs.
-    Shared API keys do NOT establish actor or tenant authorization.
+    Only ``Authorization: Bearer <token>``, ``X-Actor-Token``, or server-side
+    BFF session cookies are accepted so actor credentials never appear in URL
+    query strings or logs. Shared API keys do NOT establish actor identity.
     """
+    if request is not None:
+        from backend.app.api.routes.auth import resolve_authenticated_actor
+
+        return await resolve_authenticated_actor(
+            request,
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+            require_csrf_on_cookie_write=False,
+        )
+
     candidates: list[str] = []
 
     if authorization is not None:
@@ -291,6 +369,7 @@ async def _authenticate_read_actor(
     summary="List approval requests matching criteria",
 )
 async def list_approval_requests(
+    request: Request,
     repository_id: Annotated[str | None, Query()] = None,
     candidate_id: Annotated[str | None, Query()] = None,
     request_status: Annotated[str | None, Query(alias="status")] = None,
@@ -300,6 +379,7 @@ async def list_approval_requests(
     """List approval requests authorized for the authenticated actor."""
     try:
         actor = await _authenticate_read_actor(
+            request=request,
             authorization=authorization,
             x_actor_token=x_actor_token,
         )
@@ -321,12 +401,14 @@ async def list_approval_requests(
 )
 async def get_approval_request(
     approval_id: str,
+    request: Request,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
     x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
 ) -> ApprovalRequest:
     """Retrieve approval request by ID after enforcing repository authorization."""
     try:
         actor = await _authenticate_read_actor(
+            request=request,
             authorization=authorization,
             x_actor_token=x_actor_token,
         )
@@ -349,10 +431,20 @@ async def get_approval_request(
 async def submit_decision(
     approval_id: str,
     payload: DecisionPayload,
+    request: Request,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
+    x_csrf_token: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
 ) -> ApprovalRequest:
     """Record an immutable, cryptographically-bound decision by a human reviewer."""
     try:
-        actor = await approval_service.authenticate_actor(payload.actor_token)
+        actor = await _authenticate_write_actor(
+            request,
+            body_token=payload.actor_token,
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+            x_csrf_token=x_csrf_token,
+        )
         return approval_service.submit_decision(
             actor=actor,
             approval_id=approval_id,
@@ -377,10 +469,20 @@ async def submit_decision(
 async def revoke_approval(
     approval_id: str,
     payload: RevocationPayload,
+    request: Request,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
+    x_csrf_token: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
 ) -> ApprovalRequest:
     """Revoke approval status due to new findings, test failures, or risks."""
     try:
-        actor = await approval_service.authenticate_actor(payload.actor_token)
+        actor = await _authenticate_write_actor(
+            request,
+            body_token=payload.actor_token,
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+            x_csrf_token=x_csrf_token,
+        )
         return approval_service.revoke_approval(
             actor=actor,
             approval_id=approval_id,
@@ -398,12 +500,14 @@ async def revoke_approval(
 )
 async def evaluate_readiness(
     approval_id: str,
+    request: Request,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
     x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
 ) -> ReleaseReadinessReport:
     """Inspect release candidate readiness before triggering shipping."""
     try:
         actor = await _authenticate_read_actor(
+            request=request,
             authorization=authorization,
             x_actor_token=x_actor_token,
         )
@@ -427,10 +531,20 @@ async def evaluate_readiness(
 async def execute_release(
     approval_id: str,
     payload: ReleasePayload,
+    request: Request,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
+    x_csrf_token: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
 ) -> ReleaseExecutionRecord:
     """Authorize and execute release operation. Never merges to default branch."""
     try:
-        actor = await approval_service.authenticate_actor(payload.actor_token)
+        actor = await _authenticate_write_actor(
+            request,
+            body_token=payload.actor_token,
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+            x_csrf_token=x_csrf_token,
+        )
         return await approval_service.execute_release(
             actor=actor,
             approval_id=approval_id,
@@ -453,12 +567,14 @@ async def execute_release(
 )
 async def get_audit_trail(
     approval_id: str,
+    request: Request,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
     x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
 ) -> list[AuditEventRecord]:
     """Retrieve tamper-evident audit history for authorized repository actors."""
     try:
         actor = await _authenticate_read_actor(
+            request=request,
             authorization=authorization,
             x_actor_token=x_actor_token,
         )
@@ -480,12 +596,14 @@ async def get_audit_trail(
 )
 async def verify_audit_integrity(
     approval_id: str,
+    request: Request,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
     x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
 ) -> AuditIntegrityResponse:
     """Verify SHA-256 hash chaining without leaking repository existence."""
     try:
         actor = await _authenticate_read_actor(
+            request=request,
             authorization=authorization,
             x_actor_token=x_actor_token,
         )
@@ -516,12 +634,14 @@ async def verify_audit_integrity(
 )
 async def get_release(
     release_id: str,
+    request: Request,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
     x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
 ) -> ReleaseExecutionRecord:
     """Look up release execution record by ID after verifying repository ACL."""
     try:
         actor = await _authenticate_read_actor(
+            request=request,
             authorization=authorization,
             x_actor_token=x_actor_token,
         )
@@ -545,6 +665,7 @@ async def get_release(
     summary="List controlled release operations matching filter criteria",
 )
 async def list_releases(
+    request: Request,
     repository_id: Annotated[str | None, Query()] = None,
     release_status: Annotated[ReleaseStatus | None, Query(alias="status")] = None,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
@@ -553,6 +674,7 @@ async def list_releases(
     """List recorded release operations authorized for the authenticated actor."""
     try:
         actor = await _authenticate_read_actor(
+            request=request,
             authorization=authorization,
             x_actor_token=x_actor_token,
         )

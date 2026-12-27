@@ -1,9 +1,44 @@
 """Application configuration management using Pydantic Settings."""
 
 from typing import Any
+from urllib.parse import urlparse
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _validate_public_url(
+    url_value: str,
+    *,
+    field_name: str,
+    require_https: bool,
+    allow_path: bool,
+) -> list[str]:
+    """Validate a configured public URL for scheme, host, credentials, and path."""
+    errors: list[str] = []
+    parsed = urlparse(url_value.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        errors.append(f"{field_name} must use http or https scheme.")
+        return errors
+    if require_https and scheme != "https":
+        errors.append(f"{field_name} must use HTTPS.")
+    if not parsed.netloc or not parsed.hostname:
+        errors.append(f"{field_name} must include a valid host.")
+    if parsed.username is not None or parsed.password is not None:
+        errors.append(f"{field_name} must not contain embedded credentials.")
+    if parsed.query or parsed.fragment:
+        errors.append(f"{field_name} must not contain query parameters or fragments.")
+    if allow_path:
+        if "\\" in parsed.path or ".." in parsed.path.split("/"):
+            errors.append(f"{field_name} must not contain unsafe path traversal.")
+        if not parsed.path.startswith("/"):
+            errors.append(f"{field_name} must include an explicit callback path.")
+    elif parsed.path not in ("", "/"):
+        errors.append(
+            f"{field_name} must not include a path component (expected scheme://host[:port])."
+        )
+    return errors
 
 
 class Settings(BaseSettings):
@@ -131,10 +166,52 @@ class Settings(BaseSettings):
     API_KEY_AUTH_ENABLED: bool = False
     API_KEY: SecretStr | None = None
 
+    # OpenID Connect (Keycloak) Production Identity & BFF Configuration
+    OIDC_ENABLED: bool = False
+    OIDC_PROVIDER_NAME: str = "keycloak"
+    OIDC_ISSUER_URL: str | None = None
+    OIDC_DISCOVERY_URL: str | None = None
+    OIDC_JWKS_URI: str | None = None
+    OIDC_AUDIENCE: str = "agentforge-api"
+    OIDC_WEB_CLIENT_ID: str = "agentforge-web"
+    OIDC_WEB_CLIENT_SECRET: SecretStr | None = None
+    OIDC_API_CLIENT_ID: str = "agentforge-api"
+    OIDC_ALLOWED_ALGORITHMS: list[str] = ["RS256", "PS256", "ES256"]
+    OIDC_ALLOWED_AZP: list[str] = ["agentforge-web", "agentforge-api"]
+    OIDC_JWKS_CACHE_TTL_SECONDS: int = 300
+    OIDC_JWKS_REFRESH_MIN_INTERVAL_SECONDS: int = 15
+    OIDC_HTTP_TIMEOUT_SECONDS: float = 5.0
+    OIDC_CLOCK_SKEW_SECONDS: int = 30
+    OIDC_REQUIRE_EMAIL_VERIFIED: bool = True
+    OIDC_ALLOW_INSECURE_HTTP: bool = False
+    OIDC_AUTO_PROVISION_USERS: bool = True
+
+    # Backend-for-Frontend (BFF) OIDC Cookie Session Configuration
+    APP_PUBLIC_BASE_URL: str | None = None
+    OIDC_REDIRECT_URI: str | None = None
+    BFF_SESSION_ENABLED: bool = True
+    BFF_COOKIE_NAME: str = "agentforge_session"
+    BFF_CSRF_COOKIE_NAME: str = "agentforge_csrf"
+    BFF_STATE_COOKIE_NAME: str = "agentforge_oidc_state"
+    BFF_SESSION_TTL_SECONDS: int = 28_800
+    BFF_COOKIE_SECURE: bool = True
+    BFF_DEFAULT_REDIRECT_PATH: str = "/"
+
     @property
     def is_production(self) -> bool:
         """True if running in production mode."""
         return self.ENVIRONMENT.lower() in ("production", "prod")
+
+    @property
+    def is_oidc_configured(self) -> bool:
+        """True if OIDC is enabled with required issuer and audience settings."""
+        return bool(
+            self.OIDC_ENABLED
+            and self.OIDC_ISSUER_URL
+            and self.OIDC_ISSUER_URL.strip()
+            and self.OIDC_AUDIENCE
+            and self.OIDC_AUDIENCE.strip()
+        )
 
     @property
     def effective_ai_provider(self) -> str:
@@ -145,10 +222,10 @@ class Settings(BaseSettings):
 
     @property
     def is_auth_enforced(self) -> bool:
-        """Production mode ALWAYS enforces authentication; cannot be overridden."""
+        """Require auth in production, API-key mode, or OIDC mode."""
         if self.is_production:
             return True
-        return self.API_KEY_AUTH_ENABLED
+        return bool(self.API_KEY_AUTH_ENABLED or self.OIDC_ENABLED)
 
     def validate_configuration(self) -> list[str]:
         """Validate safety constraints and configuration consistency."""
@@ -209,6 +286,79 @@ class Settings(BaseSettings):
                 errors.append(
                     "EXECUTION_BROKER_AUTH_TOKEN must be configured with a non-empty "
                     "secret when EXECUTION_BROKER_URL is configured in production."
+                )
+
+        # 3. OIDC / Keycloak security validation when enabled
+        if self.OIDC_ENABLED:
+            issuer = (self.OIDC_ISSUER_URL or "").strip()
+            if not issuer:
+                errors.append(
+                    "OIDC_ISSUER_URL must be configured when OIDC_ENABLED is true."
+                )
+            elif self.is_production and not issuer.lower().startswith("https://"):
+                errors.append("OIDC_ISSUER_URL must use HTTPS in production.")
+            elif not self.is_production and not (
+                issuer.lower().startswith("https://")
+                or (
+                    self.OIDC_ALLOW_INSECURE_HTTP
+                    and issuer.lower().startswith("http://")
+                )
+            ):
+                errors.append(
+                    "OIDC_ISSUER_URL must use HTTPS unless "
+                    "OIDC_ALLOW_INSECURE_HTTP=true in non-production."
+                )
+            if not self.OIDC_AUDIENCE or not self.OIDC_AUDIENCE.strip():
+                errors.append(
+                    "OIDC_AUDIENCE must be configured when OIDC_ENABLED is true."
+                )
+            disallowed_algs = {"none", "hs256", "hs384", "hs512"}
+            if not self.OIDC_ALLOWED_ALGORITHMS or any(
+                alg.strip().lower() in disallowed_algs
+                for alg in self.OIDC_ALLOWED_ALGORITHMS
+            ):
+                errors.append(
+                    "OIDC_ALLOWED_ALGORITHMS must specify asymmetric algorithms "
+                    "(e.g. RS256, PS256, ES256) and never 'none' or symmetric HMAC."
+                )
+            if self.OIDC_JWKS_CACHE_TTL_SECONDS < 30:
+                errors.append(
+                    "OIDC_JWKS_CACHE_TTL_SECONDS must be at least 30 seconds."
+                )
+            if self.OIDC_HTTP_TIMEOUT_SECONDS <= 0:
+                errors.append("OIDC_HTTP_TIMEOUT_SECONDS must be positive.")
+            if self.is_production and self.OIDC_ALLOW_INSECURE_HTTP:
+                errors.append(
+                    "OIDC_ALLOW_INSECURE_HTTP cannot be enabled in production."
+                )
+            if self.is_production and not self.BFF_COOKIE_SECURE:
+                errors.append("BFF_COOKIE_SECURE must be true in production.")
+
+            pub_base = (self.APP_PUBLIC_BASE_URL or "").strip()
+            redirect_uri = (self.OIDC_REDIRECT_URI or "").strip()
+            require_https_urls = self.is_production or not self.OIDC_ALLOW_INSECURE_HTTP
+            if self.is_production and not pub_base:
+                errors.append(
+                    "APP_PUBLIC_BASE_URL must be configured with HTTPS when "
+                    "OIDC_ENABLED is true in production."
+                )
+            if pub_base:
+                errors.extend(
+                    _validate_public_url(
+                        pub_base,
+                        field_name="APP_PUBLIC_BASE_URL",
+                        require_https=require_https_urls,
+                        allow_path=False,
+                    )
+                )
+            if redirect_uri:
+                errors.extend(
+                    _validate_public_url(
+                        redirect_uri,
+                        field_name="OIDC_REDIRECT_URI",
+                        require_https=require_https_urls,
+                        allow_path=True,
+                    )
                 )
 
         return errors

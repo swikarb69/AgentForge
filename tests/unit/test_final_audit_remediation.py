@@ -281,21 +281,21 @@ async def test_read_endpoints_require_auth_and_enforce_repo_isolation(
         *single_target_routes,
     ]
 
-    # 1. Missing, malformed, conflicting tokens rejected on ALL 7 routes
+    # 1. Missing, malformed, conflicting tokens rejected on ALL 7 routes with 401
     for path in all_routes:
-        assert client.get(path).status_code == 403
+        assert client.get(path).status_code == 401
         assert (
-            client.get(path, headers={"Authorization": "Basic xyz"}).status_code == 403
+            client.get(path, headers={"Authorization": "Basic xyz"}).status_code == 401
         )
         assert (
-            client.get(path, headers={"Authorization": "Bearer   "}).status_code == 403
+            client.get(path, headers={"Authorization": "Bearer   "}).status_code == 401
         )
         assert (
             client.get(
                 path,
                 headers={"Authorization": "Bearer a_read", "X-Actor-Token": "b_read"},
             ).status_code
-            == 403
+            == 401
         )
 
     # 2. Shared global API key does NOT bypass per-repository actor authorization
@@ -306,7 +306,7 @@ async def test_read_endpoints_require_auth_and_enforce_repo_isolation(
             f"/api/v1/approval/requests/{appr_b}",
             headers={"X-API-Key": shared_key},
         ).status_code
-        == 403
+        == 401
     )
     assert (
         client.get(
@@ -336,7 +336,7 @@ async def test_read_endpoints_require_auth_and_enforce_repo_isolation(
             params={"actor_token": "a_read"},
             headers={"X-API-Key": shared_key},
         )
-        assert resp_q.status_code == 403
+        assert resp_q.status_code == 401
 
     assert (
         client.get(f"/api/v1/approval/requests/{appr_a}", headers=headers_a).status_code

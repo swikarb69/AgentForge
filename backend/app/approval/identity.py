@@ -1,8 +1,11 @@
 """Identity abstraction and authentication providers for the approval subsystem."""
 
+from __future__ import annotations
+
+import logging
 from abc import ABC, abstractmethod
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -12,6 +15,14 @@ from backend.app.approval.exceptions import (
 )
 from backend.app.approval.models import ApprovalRole
 from backend.app.core.config import settings
+
+if TYPE_CHECKING:
+    import httpx
+
+    from backend.app.approval.identity_store import SqliteIdentityStore
+    from backend.app.approval.oidc import KeycloakOidcClient
+
+logger = logging.getLogger(__name__)
 
 
 class RepositoryPermission(StrEnum):
@@ -93,16 +104,24 @@ class UserIdentity(BaseModel):
         return cleaned
 
     def has_role(self, role: ApprovalRole) -> bool:
-        """Check if user has specified role (ADMIN satisfies all roles)."""
-        if ApprovalRole.ADMIN in self.roles:
+        """Check if user has specified role.
+
+        External OIDC identities (e.g. Keycloak) NEVER receive implicit
+        release/approval roles from ``ADMIN`` alone — least privilege applies.
+        """
+        if self.auth_provider != "keycloak" and ApprovalRole.ADMIN in self.roles:
             return True
         return role in self.roles
 
     def has_repo_permission(
         self, repository_id: str, required_permission: str | RepositoryPermission
     ) -> bool:
-        """Verify repository-level permission with hierarchy support."""
-        if ApprovalRole.ADMIN in self.roles:
+        """Verify repository-level permission with hierarchy support.
+
+        External OIDC identities (including ``administrator``) NEVER bypass
+        explicit per-repository permissions.
+        """
+        if self.auth_provider != "keycloak" and ApprovalRole.ADMIN in self.roles:
             return True
 
         req_perm = (
@@ -278,22 +297,272 @@ class LocalTestIdentityProvider(IdentityProvider):
 
 
 class ProductionIdentityProvider(IdentityProvider):
-    """Explicitly unconfigured production identity provider.
+    """Keycloak OIDC production identity provider with fail-closed behavior.
 
-    Adheres to safety requirements by refusing to verify production identities
-    until enterprise SSO, OAuth 2.0 / OIDC, or GitHub App auth is configured.
+    When OIDC is not explicitly configured, refuses all authentication and
+    directory requests cleanly (fail-closed). When configured with Keycloak
+    OIDC issuer and audience settings, verifies JWT access tokens against
+    Keycloak JWKS, maps ``(issuer, subject)`` to durable internal ``actor_id``
+    records, enforces disabled-account status, applies least-privilege role
+    mapping, and records security audit events without logging secrets.
     """
 
+    def __init__(
+        self,
+        *,
+        issuer_url: str | None = None,
+        audience: str | None = None,
+        discovery_url: str | None = None,
+        jwks_uri: str | None = None,
+        allowed_algorithms: list[str] | None = None,
+        allowed_azp: list[str] | None = None,
+        jwks_cache_ttl_seconds: int | None = None,
+        jwks_refresh_min_interval_seconds: int | None = None,
+        http_timeout_seconds: float | None = None,
+        clock_skew_seconds: int | None = None,
+        require_https: bool | None = None,
+        require_email_verified: bool | None = None,
+        auto_provision_users: bool | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        identity_store: SqliteIdentityStore | None = None,
+        oidc_client: KeycloakOidcClient | None = None,
+    ) -> None:
+        from backend.app.approval.identity_store import SqliteIdentityStore
+        from backend.app.approval.oidc import KeycloakOidcClient
+
+        explicit_cfg = issuer_url is not None or oidc_client is not None
+        oidc_active = explicit_cfg or settings.OIDC_ENABLED
+
+        resolved_issuer = (
+            issuer_url if issuer_url is not None else settings.OIDC_ISSUER_URL
+        )
+        resolved_audience = audience if audience is not None else settings.OIDC_AUDIENCE
+
+        self._identity_store: SqliteIdentityStore | None = identity_store
+        self._oidc_client: KeycloakOidcClient | None = oidc_client
+        self._auto_provision = (
+            auto_provision_users
+            if auto_provision_users is not None
+            else settings.OIDC_AUTO_PROVISION_USERS
+        )
+        self._is_configured = False
+        self._config_error: str | None = None
+
+        if not oidc_active:
+            self._config_error = (
+                "Production identity provider is explicitly unconfigured. "
+                "Deployments must configure an authentic identity boundary "
+                "(such as Keycloak OIDC) before running."
+            )
+            return
+
+        if not resolved_issuer or not resolved_issuer.strip():
+            self._config_error = (
+                "Production identity provider is explicitly unconfigured: "
+                "OIDC_ISSUER_URL is missing."
+            )
+            return
+
+        if not resolved_audience or not resolved_audience.strip():
+            self._config_error = (
+                "Production identity provider is explicitly unconfigured: "
+                "OIDC_AUDIENCE is missing."
+            )
+            return
+
+        if self._oidc_client is None:
+            resolved_require_https = (
+                require_https
+                if require_https is not None
+                else (settings.is_production or not settings.OIDC_ALLOW_INSECURE_HTTP)
+            )
+            self._oidc_client = KeycloakOidcClient(
+                issuer_url=resolved_issuer,
+                audience=resolved_audience,
+                discovery_url=(
+                    discovery_url
+                    if discovery_url is not None
+                    else settings.OIDC_DISCOVERY_URL
+                ),
+                jwks_uri=(jwks_uri if jwks_uri is not None else settings.OIDC_JWKS_URI),
+                allowed_algorithms=(
+                    allowed_algorithms
+                    if allowed_algorithms is not None
+                    else settings.OIDC_ALLOWED_ALGORITHMS
+                ),
+                allowed_azp=(
+                    allowed_azp
+                    if allowed_azp is not None
+                    else settings.OIDC_ALLOWED_AZP
+                ),
+                jwks_cache_ttl_seconds=(
+                    jwks_cache_ttl_seconds
+                    if jwks_cache_ttl_seconds is not None
+                    else settings.OIDC_JWKS_CACHE_TTL_SECONDS
+                ),
+                jwks_refresh_min_interval_seconds=(
+                    jwks_refresh_min_interval_seconds
+                    if jwks_refresh_min_interval_seconds is not None
+                    else settings.OIDC_JWKS_REFRESH_MIN_INTERVAL_SECONDS
+                ),
+                http_timeout_seconds=(
+                    http_timeout_seconds
+                    if http_timeout_seconds is not None
+                    else settings.OIDC_HTTP_TIMEOUT_SECONDS
+                ),
+                clock_skew_seconds=(
+                    clock_skew_seconds
+                    if clock_skew_seconds is not None
+                    else settings.OIDC_CLOCK_SKEW_SECONDS
+                ),
+                require_https=resolved_require_https,
+                require_email_verified=(
+                    require_email_verified
+                    if require_email_verified is not None
+                    else settings.OIDC_REQUIRE_EMAIL_VERIFIED
+                ),
+                http_client=http_client,
+            )
+
+        if self._identity_store is None:
+            self._identity_store = SqliteIdentityStore()
+
+        self._is_configured = True
+
+    @property
+    def is_configured(self) -> bool:
+        """True if OIDC discovery/JWKS and identity store are ready."""
+        return self._is_configured
+
+    @property
+    def identity_store(self) -> SqliteIdentityStore:
+        """Return backing identity store, raising fail-closed error if unconfigured."""
+        if not self._is_configured or self._identity_store is None:
+            raise IdentityVerificationError(
+                "Production identity directory is unconfigured."
+            )
+        return self._identity_store
+
+    @property
+    def oidc_client(self) -> KeycloakOidcClient:
+        """Return configured OIDC client, raising fail-closed error if unconfigured."""
+        if not self._is_configured or self._oidc_client is None:
+            raise IdentityVerificationError(
+                self._config_error
+                or "Production identity provider is explicitly unconfigured."
+            )
+        return self._oidc_client
+
     async def authenticate(self, credentials_or_token: str) -> UserIdentity:
-        """Raise error indicating production authentication is not configured."""
-        raise IdentityVerificationError(
-            "Production identity provider is explicitly unconfigured. "
-            "Deployments must configure an authentic identity boundary "
-            "(such as GitHub OAuth/App or enterprise OIDC) before running."
+        """Verify Keycloak JWT access token and map ``(issuer, subject)`` to user."""
+        if (
+            not self._is_configured
+            or self._oidc_client is None
+            or self._identity_store is None
+        ):
+            raise IdentityVerificationError(
+                self._config_error
+                or "Production identity provider is explicitly unconfigured."
+            )
+
+        try:
+            claims = await self._oidc_client.verify_access_token(credentials_or_token)
+        except IdentityVerificationError as err:
+            reason_text = str(err)
+            is_outage = "unavailable" in reason_text.lower()
+            try:
+                self._identity_store.record_audit_event(
+                    event_type="idp_outage" if is_outage else "token_rejected",
+                    actor_id="anonymous",
+                    issuer=self._oidc_client.issuer_url,
+                    outcome="failure",
+                    reason=reason_text,
+                )
+            except Exception:
+                # Audit persistence issues must never downgrade or swallow rejection
+                logger.debug(
+                    "Audit persistence failed during token rejection.", exc_info=True
+                )
+            raise
+
+        try:
+            stored = self._identity_store.resolve_or_provision_oidc_identity(
+                issuer=claims.issuer,
+                subject=claims.subject,
+                username=claims.username,
+                display_name=claims.display_name,
+                email=claims.email,
+                email_verified=claims.email_verified,
+                auto_provision=self._auto_provision,
+            )
+        except IdentityVerificationError as err:
+            try:
+                self._identity_store.record_audit_event(
+                    event_type="auth_failed",
+                    actor_id="unknown",
+                    issuer=claims.issuer,
+                    subject=claims.subject,
+                    outcome="failure",
+                    reason=str(err),
+                )
+            except Exception:
+                logger.debug(
+                    "Audit persistence failed during auth failure.", exc_info=True
+                )
+            raise
+
+        # Merge stored explicit internal roles with least-privilege mapped token roles
+        combined_roles = list(stored.roles)
+        for r in claims.roles:
+            if r not in combined_roles:
+                combined_roles.append(r)
+
+        identity = UserIdentity(
+            actor_id=stored.actor_id,
+            username=stored.username,
+            display_name=stored.display_name,
+            email=stored.email,
+            roles=combined_roles,
+            repository_permissions=stored.repository_permissions,
+            is_authenticated=not stored.is_disabled,
+            auth_provider="keycloak",
+            metadata={
+                "issuer": claims.issuer,
+                "subject": claims.subject,
+                "azp": claims.azp,
+                "email_verified": claims.email_verified,
+                "token_id": claims.token_id,
+            },
         )
 
+        self._identity_store.record_audit_event(
+            event_type="auth_succeeded",
+            actor_id=identity.actor_id,
+            issuer=claims.issuer,
+            subject=claims.subject,
+            outcome="success",
+            reason="Keycloak OIDC JWT authenticated.",
+            metadata={"azp": claims.azp},
+        )
+        return identity
+
     async def get_identity(self, actor_id: str) -> UserIdentity | None:
-        """Raise error indicating production authentication lookup is unconfigured."""
-        raise IdentityVerificationError(
-            "Production identity directory is unconfigured."
+        """Retrieve persisted internal user identity by ``actor_id``."""
+        if not self._is_configured or self._identity_store is None:
+            raise IdentityVerificationError(
+                "Production identity directory is unconfigured."
+            )
+        stored = self._identity_store.get_user(actor_id)
+        if stored is None:
+            return None
+        return UserIdentity(
+            actor_id=stored.actor_id,
+            username=stored.username,
+            display_name=stored.display_name,
+            email=stored.email,
+            roles=stored.roles,
+            repository_permissions=stored.repository_permissions,
+            is_authenticated=not stored.is_disabled,
+            auth_provider="keycloak",
+            metadata={"email_verified": stored.email_verified},
         )

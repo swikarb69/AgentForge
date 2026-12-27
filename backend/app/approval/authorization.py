@@ -1,5 +1,10 @@
 """Authorization policies and permission enforcement engine."""
 
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
 from pydantic import BaseModel, Field
 
 from backend.app.approval.exceptions import (
@@ -25,6 +30,11 @@ from backend.app.approval.models import (
 )
 from backend.app.core.config import settings
 
+if TYPE_CHECKING:
+    from backend.app.approval.identity_store import SqliteIdentityStore
+
+logger = logging.getLogger(__name__)
+
 
 class AuthorizationDecision(BaseModel):
     """Result of an authorization evaluation."""
@@ -39,13 +49,47 @@ class AuthorizationDecision(BaseModel):
 class AuthorizationEngine:
     """Enforces role-based, repository-level, and separation-of-duties authorization."""
 
-    def __init__(self, identity_provider: IdentityProvider | None = None) -> None:
+    def __init__(
+        self,
+        identity_provider: IdentityProvider | None = None,
+        identity_store: SqliteIdentityStore | None = None,
+    ) -> None:
         if identity_provider is not None:
             self._identity_provider = identity_provider
-        elif settings.is_production:
-            self._identity_provider = ProductionIdentityProvider()
+        elif settings.is_production or settings.OIDC_ENABLED:
+            self._identity_provider = ProductionIdentityProvider(
+                identity_store=identity_store
+            )
         else:
             self._identity_provider = LocalTestIdentityProvider()
+        self._identity_store = identity_store or getattr(
+            self._identity_provider, "_identity_store", None
+        )
+
+    def _audit_denial(
+        self,
+        actor: UserIdentity,
+        reason: str,
+        *,
+        action: str,
+        repository_id: str | None = None,
+    ) -> None:
+        """Persist permission-denial audit without ever allowing denial bypass."""
+        if not actor.is_authenticated or self._identity_store is None:
+            return
+        try:
+            self._identity_store.record_audit_event(
+                event_type="permission_denied",
+                actor_id=actor.actor_id,
+                outcome="denied",
+                reason=reason,
+                metadata={"action": action, "repository_id": repository_id},
+            )
+        except Exception:
+            # Never permit audit failures to suppress authorization enforcement
+            logger.debug(
+                "Audit persistence failed during permission denial.", exc_info=True
+            )
 
     @property
     def identity_provider(self) -> IdentityProvider:
@@ -69,6 +113,19 @@ class AuthorizationEngine:
         has_repo_write = actor.has_repo_permission(
             repository_id, RepositoryPermission.WRITE
         )
+        if actor.auth_provider == "keycloak":
+            if not has_repo_write:
+                msg = (
+                    f"Actor '{actor.actor_id}' lacks write permission "
+                    f"for repository '{repository_id}'."
+                )
+                return AuthorizationDecision(
+                    allowed=False, reason=msg, violations=[msg]
+                )
+            return AuthorizationDecision(
+                allowed=True, reason="Actor authorized to request approval"
+            )
+
         has_req_role = (
             actor.has_role(ApprovalRole.REQUESTER)
             or actor.has_role(ApprovalRole.APPROVER)
@@ -119,7 +176,10 @@ class AuthorizationEngine:
         # 2. Role authorization check
         if outcome == DecisionOutcome.APPROVED:
             has_role = any(actor.has_role(r) for r in policy.required_roles)
-            if not has_role and not actor.has_role(ApprovalRole.ADMIN):
+            allow_admin_role = actor.auth_provider != "keycloak" and actor.has_role(
+                ApprovalRole.ADMIN
+            )
+            if not has_role and not allow_admin_role:
                 msg = (
                     f"Actor '{actor.actor_id}' lacks required role among "
                     f"{[r.value for r in policy.required_roles]} to approve."
@@ -175,8 +235,11 @@ class AuthorizationEngine:
                 violations=["Unauthenticated actor"],
             )
 
-        # Admins or repo admins can always revoke
-        if actor.has_role(ApprovalRole.ADMIN) or actor.has_repo_permission(
+        # Admins or repo admins can always revoke (for Keycloak, requires explicit
+        # repository admin permission or prior approver status — no global bypass)
+        if (
+            actor.auth_provider != "keycloak" and actor.has_role(ApprovalRole.ADMIN)
+        ) or actor.has_repo_permission(
             request.repository_id, RepositoryPermission.ADMIN
         ):
             return AuthorizationDecision(
@@ -221,18 +284,26 @@ class AuthorizationEngine:
             )
             violations.append(msg)
 
-        # 2. Release operator or admin role required
-        if not (
-            actor.has_role(ApprovalRole.RELEASE_OPERATOR)
-            or actor.has_role(ApprovalRole.ADMIN)
-        ):
-            msg = f"Actor '{actor.actor_id}' lacks release operator or admin role."
+        # 2. Explicit release operator role required (no automatic ADMIN release grant)
+        if ApprovalRole.RELEASE_OPERATOR not in actor.roles:
+            msg = f"Actor '{actor.actor_id}' lacks release_operator role."
             violations.append(msg)
 
-        # 3. Repository release permission
-        if not actor.has_repo_permission(
+        # 3. Repository release permission (even ADMIN must hold explicit release ACL)
+        has_rel_perm = actor.has_repo_permission(
             request.repository_id, RepositoryPermission.RELEASE
-        ):
+        ) and (
+            actor.auth_provider != "keycloak"
+            or any(
+                RepositoryPermission.RELEASE.value in perms
+                or RepositoryPermission.ADMIN.value in perms
+                for perms in (
+                    actor.repository_permissions.get(request.repository_id, []),
+                    actor.repository_permissions.get("*", []),
+                )
+            )
+        )
+        if not has_rel_perm:
             msg = (
                 f"Actor '{actor.actor_id}' lacks release permission on "
                 f"repository '{request.repository_id}'."
@@ -272,6 +343,12 @@ class AuthorizationEngine:
         if not decision.allowed:
             if not actor.is_authenticated:
                 raise IdentityVerificationError(decision.reason)
+            self._audit_denial(
+                actor,
+                decision.reason,
+                action="request_approval",
+                repository_id=repository_id,
+            )
             raise RepositoryPermissionError(decision.reason)
 
     def enforce_can_decide(
@@ -285,6 +362,12 @@ class AuthorizationEngine:
         if not decision.allowed:
             if not actor.is_authenticated:
                 raise IdentityVerificationError(decision.reason)
+            self._audit_denial(
+                actor,
+                decision.reason,
+                action=f"decide_{outcome.value}",
+                repository_id=request.repository_id,
+            )
             for v in decision.violations:
                 if "Separation of duties" in v:
                     raise SeparationOfDutiesError(v)
@@ -302,6 +385,12 @@ class AuthorizationEngine:
         if not decision.allowed:
             if not actor.is_authenticated:
                 raise IdentityVerificationError(decision.reason)
+            self._audit_denial(
+                actor,
+                decision.reason,
+                action="revoke",
+                repository_id=request.repository_id,
+            )
             raise UnauthorizedApproverError(decision.reason)
 
     def enforce_can_release(
@@ -312,6 +401,12 @@ class AuthorizationEngine:
         if not decision.allowed:
             if not actor.is_authenticated:
                 raise IdentityVerificationError(decision.reason)
+            self._audit_denial(
+                actor,
+                decision.reason,
+                action="release",
+                repository_id=request.repository_id,
+            )
             for v in decision.violations:
                 if "not 'approved'" in v:
                     raise ApprovalPolicyViolationError(v)
@@ -340,7 +435,7 @@ class AuthorizationEngine:
                 violations=["Missing repository identifier"],
             )
 
-        if ApprovalRole.ADMIN in actor.roles:
+        if actor.auth_provider != "keycloak" and ApprovalRole.ADMIN in actor.roles:
             return AuthorizationDecision(
                 allowed=True,
                 reason=(
@@ -372,4 +467,10 @@ class AuthorizationEngine:
         if not decision.allowed:
             if not actor.is_authenticated:
                 raise IdentityVerificationError(decision.reason)
+            self._audit_denial(
+                actor,
+                decision.reason,
+                action="read_repository",
+                repository_id=repository_id,
+            )
             raise RepositoryPermissionError(decision.reason)
