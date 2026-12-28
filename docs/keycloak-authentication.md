@@ -10,7 +10,7 @@
 | FastAPI BFF OIDC endpoints (`/api/v1/auth/*`) | **Implemented & Tested Locally** | PKCE S256, Login CSRF state cookie binding, HttpOnly cookies, CSRF header/origin checks, open-redirect blocking |
 | Keycloak realm config (`deploy/keycloak/agentforge-realm.json`) | **Verified Locally (Keycloak 26.1.4)** | Realm import verified against live Keycloak `26.1.4`; ID & access tokens emit `sub`, `aud=agentforge-api`, and explicit `realm_access.roles` (`basic` scope + `scopeMappings`, `fullScopeAllowed=false`, `sslRequired="external"`). Production realm provisioning remains outstanding |
 | Live local Keycloak `26.1.4` runtime (`docker-compose.keycloak.yml` + local HTTPS test harness) | **Verified Locally (Isolated Test Scope)** | Live HTTPS integration verified PKCE `S256` login/callback, BFF session lifecycle (creation, persistence, logout, external-identity unlink revocation), negative JWT/auth rejections, repository ACL boundaries, and JWKS cache outage/recovery. Limitation: enabling TLS directly on Keycloak switches management port `9000` to HTTPS, so the plain-HTTP `/dev/tcp/127.0.0.1/9000` Compose healthcheck requires reverse-proxy TLS termination or an HTTPS probe |
-| React / Vite frontend (`agentforge-web` UI) | **Not Present in Repository** | No frontend codebase exists yet in `AgentForge`; backend BFF routes and Keycloak client definitions are prepared for frontend integration |
+| React / Vite frontend (`agentforge-web` UI) | **Implemented & Verified Against Contract** | Full React 19 + TypeScript BFF SPA in `frontend/` (`credentials: 'include'`, `X-CSRF-Token`, zero web-storage tokens). TypeScript, ESLint, Vitest+MSW, Vite build, and Playwright Chromium verified against backend contracts; live Keycloak browser login requires running Keycloak + HTTPS/localhost dev stack |
 | Keycloak SMTP / Live Password Reset / Live MFA | **Not Tested Live** | Configured in realm JSON policy only; requires live Keycloak + SMTP configuration before claiming operational delivery |
 
 ---
@@ -30,7 +30,7 @@ AgentForge uses a **Backend-for-Frontend (BFF) OIDC session pattern** combined w
    - `ProductionIdentityProvider` verifies RS256/PS256/ES256 JWT access tokens via `PyJWT` + cached Keycloak JWKS.
    - ID tokens (`typ: ID`, `id+jwt`, `nonce`, `at_hash`) are explicitly rejected when presented as API access tokens.
 
-*(Note: No React/Vite frontend codebase currently exists in this repository. When the frontend UI is added at `http://localhost:3000` or same-origin behind TLS termination, it should authenticate via `/api/v1/auth/login` -> `/api/v1/auth/callback` using `credentials: "include"` and `X-CSRF-Token`, with zero browser token storage.)*
+*(Note: The React + Vite BFF frontend in `frontend/` authenticates via `/api/v1/auth/login` -> `/api/v1/auth/callback` on a single origin via Vite dev proxy in development or Nginx reverse proxy `deploy/nginx/agentforge.conf` in deployment, using `credentials: "include"` and `X-CSRF-Token`, with zero browser token storage.)*
 
 ---
 
@@ -194,5 +194,5 @@ Production deployments MUST provide:
 ## 11. Outstanding Production Prerequisites
 1. Provision production Keycloak 26.x cluster behind HTTPS with external PostgreSQL and backups.
 2. Configure production SMTP relay in Keycloak for email verification and password reset, then run live tests.
-3. Implement React/Vite SPA frontend (`agentforge-web` UI) wired to BFF endpoints (`/api/v1/auth/login`, `/logout`, `/me`, `X-CSRF-Token`).
-4. Provision and verify the production Keycloak/PostgreSQL cluster, production SMTP delivery, and real-browser UI authentication behind reverse-proxy TLS termination (local non-browser Keycloak `26.1.4` TLS integration testing passed; production deployment remains unverified).
+3. Configure production reverse proxy (`deploy/nginx/agentforge.conf`) behind TLS termination with `APP_PUBLIC_BASE_URL=https://<your-domain>`, `OIDC_ALLOW_INSECURE_HTTP=false`, and `BFF_COOKIE_SECURE=true`.
+4. Provision and verify the production Keycloak/PostgreSQL cluster, production SMTP delivery, and end-to-end browser SSO login against production Keycloak.

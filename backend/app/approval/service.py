@@ -3,7 +3,10 @@
 from pathlib import Path
 from typing import Any
 
-from backend.app.approval.artifact_vault import SqliteArtifactVault
+from backend.app.approval.artifact_vault import (
+    SqliteArtifactVault,
+    StoredArtifact,
+)
 from backend.app.approval.audit import (
     AuditEventRecord,
     AuditTrailStore,
@@ -209,6 +212,27 @@ class ApprovalService:
         if actor is not None:
             self.auth_engine.enforce_can_read_repository(actor, request.repository_id)
         return request
+
+    def get_request_artifact(
+        self,
+        approval_id: str,
+        actor: UserIdentity,
+    ) -> StoredArtifact:
+        """Retrieve vault artifact bound to an approval request after READ ACL."""
+        request = self.get_approval_request(approval_id, actor=actor)
+        binding = request.artifact_binding
+        return self.artifact_vault.get_artifact(
+            repository_id=request.repository_id,
+            artifact_id=binding.artifact_id,
+            candidate_id=(
+                request.release_candidate_id if binding.artifact_id is None else None
+            ),
+            artifact_version=(
+                binding.artifact_version if binding.artifact_id is None else None
+            ),
+            expected_patch_hash=binding.patch_hash,
+            actor=actor,
+        )
 
     def list_approval_requests(
         self,

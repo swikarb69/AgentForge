@@ -2,6 +2,7 @@
 
 import uuid
 from pathlib import Path
+from typing import Any
 
 from backend.app.execution.docker_runner import DockerRunner
 from backend.app.execution.models import (
@@ -30,6 +31,7 @@ class ExecutionService:
         docker_runner: DockerRunner | None = None,
         test_executor: TestExecutor | None = None,
         generation_service: GenerationService | None = None,
+        governance_store: Any | None = None,
     ) -> None:
         self.workspace_manager = workspace_manager or WorkspaceManager()
         self.patch_applier = patch_applier or PatchApplier()
@@ -38,11 +40,30 @@ class ExecutionService:
             docker_runner=self.docker_runner
         )
         self.generation_service = generation_service
+        self.governance_store = governance_store
         self._reports: dict[str, VerificationReport] = {}
+        self._repo_by_execution_id: dict[str, str] = {}
 
     def get_report(self, execution_id: str) -> VerificationReport | None:
         """Retrieve stored verification report by ID."""
         return self._reports.get(execution_id)
+
+    def get_execution_repository(
+        self,
+        execution_id: str,
+        *,
+        governance_store: Any | None = None,
+    ) -> str | None:
+        """Return canonical repository path recorded for an execution ID."""
+        repo = self._repo_by_execution_id.get(execution_id)
+        if repo is not None:
+            return repo
+        active_store = governance_store or self.governance_store
+        if active_store is not None:
+            owned = active_store.get_resource_ownership("execution", execution_id)
+            if owned is not None:
+                return str(owned[0])
+        return None
 
     def list_reports(self) -> list[VerificationReport]:
         """List all stored verification reports."""
@@ -51,6 +72,9 @@ class ExecutionService:
     async def execute_and_verify(
         self,
         request: CreateExecutionRequest,
+        *,
+        owner_actor_id: str | None = None,
+        governance_store: Any | None = None,
     ) -> VerificationReport:
         """Execute end-to-end sandboxed patch application and verification.
 
@@ -61,6 +85,16 @@ class ExecutionService:
         5. Cleans up ephemeral workspace
         """
         execution_id = f"exec-{uuid.uuid4().hex[:12]}"
+        canonical_repo = str(Path(request.repository_path).resolve())
+        self._repo_by_execution_id[execution_id] = canonical_repo
+        active_store = governance_store or self.governance_store
+        if active_store is not None:
+            active_store.record_resource_ownership(
+                resource_type="execution",
+                resource_id=execution_id,
+                repository_ref=canonical_repo,
+                owner_actor_id=owner_actor_id,
+            )
         policy = request.policy or ExecutionPolicy()
 
         # Validate policy bounds

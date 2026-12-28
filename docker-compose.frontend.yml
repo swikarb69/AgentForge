@@ -1,0 +1,31 @@
+# ==============================================================================
+# AgentForge Frontend Reverse-Proxy Override (Additive)
+# ==============================================================================
+# Usage alongside docker-compose.yml (and optionally docker-compose.keycloak.yml):
+#   docker compose -f docker-compose.yml -f docker-compose.frontend.yml up -d
+#
+# Serves the compiled React SPA and proxies /api/* same-origin on port 3000.
+# Does not weaken backend broker isolation or authentication controls.
+# ==============================================================================
+
+services:
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    image: agentforge-frontend:0.11.0
+    container_name: agentforge-frontend
+    restart: unless-stopped
+    read_only: true
+    ports:
+      - "127.0.0.1:3000:8080"
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+    depends_on:
+      - agentforge
+    networks:
+      - agentforge-internal
+      - default
+    security_opt:
+      - no-new-privileges:true

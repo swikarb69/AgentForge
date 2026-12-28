@@ -1,7 +1,6 @@
 """Unit tests for approval identity abstraction and authorization engine."""
 
 import pytest
-from pydantic import ValidationError
 
 from backend.app.api.routes.approval import CreateApprovalRequestPayload
 from backend.app.approval.authorization import AuthorizationEngine
@@ -497,23 +496,39 @@ async def test_test_mode_explicit_and_default_identity_provider(
 
 
 def test_create_approval_request_payload_requires_actor_token() -> None:
-    """Verify that CreateApprovalRequestPayload does not provide default mock tokens."""
+    """Verify approval request schema omits mock tokens and fails closed via HTTP."""
+    from fastapi.testclient import TestClient
+
+    from backend.app.main import app
+
     binding = ArtifactBinding(
         patch_hash=VALID_HASH_A,
         review_hash=VALID_HASH_B,
         target_branch="main",
     )
-    # Omitting actor_token raises ValidationError
-    with pytest.raises(ValidationError):
-        CreateApprovalRequestPayload.model_validate(
-            {
-                "repository_id": "repo_corp",
-                "release_candidate_id": "rc_01",
-                "artifact_binding": binding.model_dump(),
-            }
-        )
+    # Omitting actor_token leaves it None (never a hardcoded mock token)
+    payload_no_tok = CreateApprovalRequestPayload.model_validate(
+        {
+            "repository_id": "repo_corp",
+            "release_candidate_id": "rc_01",
+            "artifact_binding": binding.model_dump(),
+        }
+    )
+    assert payload_no_tok.actor_token is None
 
-    # Supplying actor_token explicitly succeeds
+    # HTTP POST without header, BFF cookie, or actor_token fails closed (401)
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/approval/requests",
+        json={
+            "repository_id": "repo_corp",
+            "release_candidate_id": "rc_01",
+            "artifact_binding": binding.model_dump(),
+        },
+    )
+    assert resp.status_code == 401
+
+    # Supplying actor_token explicitly succeeds on the schema
     payload = CreateApprovalRequestPayload(
         repository_id="repo_corp",
         release_candidate_id="rc_01",

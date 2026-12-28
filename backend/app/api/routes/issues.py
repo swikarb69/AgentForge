@@ -1,7 +1,12 @@
 """API endpoints for issue analysis and repository issue mapping."""
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 
+from backend.app.api.dependencies import (
+    enforce_route_repo_permission,
+    resolve_optional_route_actor,
+)
+from backend.app.approval.identity import RepositoryPermission
 from backend.app.issue.models import (
     AnalyzeIssueRequest,
     IssueAnalysis,
@@ -20,8 +25,12 @@ context_builder = IssueContextBuilder()
     summary="Analyze software issue text into structured requirements",
     status_code=status.HTTP_200_OK,
 )
-def analyze_issue(payload: AnalyzeIssueRequest) -> IssueAnalysis:
+async def analyze_issue(
+    payload: AnalyzeIssueRequest,
+    request: Request,
+) -> IssueAnalysis:
     """Analyze issue title and description into engineering requirements."""
+    await resolve_optional_route_actor(request)
     try:
         return context_builder.analyze_issue(
             title=payload.title,
@@ -41,8 +50,18 @@ def analyze_issue(payload: AnalyzeIssueRequest) -> IssueAnalysis:
     summary="Map software issue to repository context and relevance matches",
     status_code=status.HTTP_200_OK,
 )
-def get_issue_context(payload: IssueContextRequest) -> IssueContext:
+async def get_issue_context(
+    payload: IssueContextRequest,
+    request: Request,
+) -> IssueContext:
     """Map software issue to repository intelligence, symbols, and code chunks."""
+    actor = await resolve_optional_route_actor(request)
+    enforce_route_repo_permission(
+        actor,
+        payload.repository_path,
+        RepositoryPermission.READ,
+        action_label="issue_context",
+    )
     try:
         return context_builder.build_context(
             repository_path=payload.repository_path,

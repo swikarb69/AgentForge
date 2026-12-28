@@ -2,6 +2,7 @@
 
 import logging
 import uuid
+from pathlib import Path
 from typing import Any
 
 from backend.app.generation.context import SourceContextBuilder
@@ -37,6 +38,7 @@ class GenerationService:
         patch_builder: PatchBuilder | None = None,
         planning_engine: PlanningEngine | None = None,
         plan_validator: PlanValidator | None = None,
+        governance_store: Any | None = None,
     ) -> None:
         """Initialize all pipeline components for the generation service."""
         self.context_builder = context_builder or SourceContextBuilder()
@@ -45,14 +47,29 @@ class GenerationService:
         self.patch_builder = patch_builder or PatchBuilder()
         self.planning_engine = planning_engine or PlanningEngine()
         self.plan_validator = plan_validator or PlanValidator()
+        self.governance_store = governance_store
         self._history: dict[str, GenerationResult] = {}
+        self._repo_by_generation_id: dict[str, str] = {}
 
     async def generate_code(
         self,
         payload: CreateGenerationRequest,
+        *,
+        owner_actor_id: str | None = None,
+        governance_store: Any | None = None,
     ) -> GenerationResult:
         """Execute end-to-end code generation and return auditable result artifact."""
         generation_id = f"GEN-{uuid.uuid4().hex[:8].upper()}"
+        canonical_repo = str(Path(payload.repository_path).resolve())
+        self._repo_by_generation_id[generation_id] = canonical_repo
+        active_store = governance_store or self.governance_store
+        if active_store is not None:
+            active_store.record_resource_ownership(
+                resource_type="generation",
+                resource_id=generation_id,
+                repository_ref=canonical_repo,
+                owner_actor_id=owner_actor_id,
+            )
         active_provider_type = (
             payload.provider_type or self.generator.provider.provider_type
         )
@@ -234,3 +251,20 @@ class GenerationService:
     def get_generation(self, generation_id: str) -> GenerationResult | None:
         """Retrieve a stored generation result by ID."""
         return self._history.get(generation_id)
+
+    def get_generation_repository(
+        self,
+        generation_id: str,
+        *,
+        governance_store: Any | None = None,
+    ) -> str | None:
+        """Return canonical repository path recorded for a generation ID."""
+        repo = self._repo_by_generation_id.get(generation_id)
+        if repo is not None:
+            return repo
+        active_store = governance_store or self.governance_store
+        if active_store is not None:
+            owned = active_store.get_resource_ownership("generation", generation_id)
+            if owned is not None:
+                return str(owned[0])
+        return None

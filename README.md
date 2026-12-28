@@ -79,14 +79,11 @@ flowchart TD
 
 ## Technology Stack
 
-- **Language**: Python 3.13+
-- **API Framework**: FastAPI & Uvicorn
-- **Configuration & Validation**: Pydantic v2 & Pydantic Settings
-- **Testing**: Pytest, Pytest-Cov, Pytest-Asyncio
-- **Code Quality & Formatting**: Ruff, MyPy
-- **Security Scanner**: Bandit
-- **Containerization**: Docker & Docker Compose
-- **CI/CD**: GitHub Actions
+- **Backend**: Python 3.13+, FastAPI, Uvicorn, Pydantic v2, SQLite
+- **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, TanStack Query, React Router
+- **Testing**: Pytest, Vitest, React Testing Library, MSW, Playwright
+- **Code Quality & Security**: Ruff, MyPy, Bandit, ESLint, Prettier, pip-audit
+- **Identity & Containerization**: Keycloak OIDC (PKCE S256 + HttpOnly BFF), Docker, Docker Compose, Nginx
 
 ---
 
@@ -177,6 +174,16 @@ AgentForge/
 ├── agentforge-fixtures/
 │   └── sample-project/                # Fixture repository for integration testing
 │
+├── deploy/
+│   ├── keycloak/                      # Local Keycloak realm & client definitions
+│   └── nginx/                         # Production-style single-origin SPA + /api reverse proxy
+│
+├── frontend/
+│   ├── src/                           # React 19 + TypeScript BFF Governance SPA
+│   ├── e2e/                           # Playwright end-to-end verification tests
+│   ├── Dockerfile                     # Non-root multi-stage frontend image
+│   └── package.json                   # Frontend build, lint & test dependencies
+│
 ├── sandbox/
 │   ├── Dockerfile                    # Isolated sandbox container baseline
 │   └── policies/
@@ -238,10 +245,22 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-### 2. Run FastAPI Application
+### 2. Run FastAPI Application + React Frontend (Same-Origin BFF)
 ```bash
+# Terminal 1: FastAPI backend (127.0.0.1:8000)
 uvicorn backend.app.main:app --reload --port 8000
+
+# Terminal 2: React governance frontend (127.0.0.1:3000, proxies /api -> 8000)
+cd frontend
+npm install
+npm run dev
 ```
+Or run both via Docker Compose with the frontend reverse-proxy override:
+```bash
+docker compose -f docker-compose.yml -f docker-compose.frontend.yml up -d
+```
+See [docs/frontend-architecture.md](docs/frontend-architecture.md), [docs/api-frontend-contract.md](docs/api-frontend-contract.md), and [docs/keycloak-authentication.md](docs/keycloak-authentication.md) for authentication and deployment details.
+
 Endpoints:
 - Health Check: `http://localhost:8000/api/v1/health`
 - Version Info: `http://localhost:8000/api/v1/version`
@@ -291,6 +310,13 @@ bandit -r backend/app
 
 # Run Unit & Integration Tests with Coverage
 pytest --cov=backend/app --cov-report=term-missing
+
+# Frontend Verification (in frontend/)
+npm run typecheck
+npm run lint
+npm test
+npm run build
+npm run test:e2e
 ```
 
 ---

@@ -42,7 +42,9 @@ from backend.app.approval.identity import (
 )
 from backend.app.approval.identity_store import (
     ExternalIdentityLink,
+    IdentityAuditRecord,
     SqliteIdentityStore,
+    StoredUserRecord,
 )
 from backend.app.approval.models import ApprovalRole
 from backend.app.core.config import settings
@@ -863,5 +865,82 @@ async def grant_repo_permission_endpoint(
     except ApprovalValidationError as err:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
+            detail=redact_secrets(str(err)),
+        ) from None
+
+
+@router.get(
+    "/users",
+    response_model=list[StoredUserRecord],
+    summary="List internal AgentForge users (ADMIN only)",
+)
+async def list_directory_users(
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
+) -> list[StoredUserRecord]:
+    """List directory user records and repository grants (ADMIN only)."""
+    try:
+        actor = await resolve_authenticated_actor(
+            request,
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+            require_csrf_on_cookie_write=False,
+        )
+        return _get_identity_store().list_users(actor, limit=limit, offset=offset)
+    except IdentityVerificationError as err:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=redact_secrets(str(err)),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from None
+    except UnauthorizedApproverError as err:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=redact_secrets(str(err)),
+        ) from None
+
+
+@router.get(
+    "/audit",
+    response_model=list[IdentityAuditRecord],
+    summary="List identity and authentication audit events (ADMIN only)",
+)
+async def list_identity_audit_events(
+    request: Request,
+    actor_id: Annotated[str | None, Query()] = None,
+    event_type: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
+) -> list[IdentityAuditRecord]:
+    """Retrieve sanitized chronological identity audit events (ADMIN only)."""
+    try:
+        actor = await resolve_authenticated_actor(
+            request,
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+            require_csrf_on_cookie_write=False,
+        )
+        if ApprovalRole.ADMIN not in actor.roles:
+            raise UnauthorizedApproverError(
+                "Only an authenticated ADMIN may inspect identity audit logs."
+            )
+        events = _get_identity_store().list_audit_events(
+            actor_id=actor_id,
+            event_type=event_type,
+        )
+        return events[-limit:]
+    except IdentityVerificationError as err:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=redact_secrets(str(err)),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from None
+    except UnauthorizedApproverError as err:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
             detail=redact_secrets(str(err)),
         ) from None

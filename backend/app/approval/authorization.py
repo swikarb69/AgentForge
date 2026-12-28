@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
@@ -416,10 +418,82 @@ class AuthorizationEngine:
                     raise RepositoryPermissionError(v)
             raise UnauthorizedApproverError(decision.reason)
 
-    def check_can_read_repository(
-        self, actor: UserIdentity, repository_id: str
+    @staticmethod
+    def _has_canonical_repo_permission(
+        actor: UserIdentity,
+        repository_id: str,
+        required_permission: RepositoryPermission,
+    ) -> bool:
+        """Check explicit repo ACL with safe path normalization and no traversal."""
+        clean_repo = (repository_id or "").strip()
+        if not clean_repo or "\x00" in clean_repo:
+            return False
+
+        # Reject explicit parent-directory traversal segments in raw identifiers
+        normalized_parts = clean_repo.replace("\\", "/").split("/")
+        looks_like_path = (
+            os.path.isabs(clean_repo)
+            or "\\" in clean_repo
+            or clean_repo.startswith("./")
+            or clean_repo.startswith(".\\")
+            or clean_repo == "."
+            or (len(clean_repo) >= 2 and clean_repo[1] == ":")
+        )
+        if not looks_like_path and ".." in normalized_parts:
+            return False
+
+        if not looks_like_path:
+            return actor.has_repo_permission(clean_repo, required_permission)
+
+        try:
+            resolved_target = Path(clean_repo).resolve()
+        except (OSError, ValueError):
+            return False
+
+        resolved_str = str(resolved_target)
+        if actor.has_repo_permission(resolved_str, required_permission):
+            return True
+
+        # Only compare resolved paths against permission keys that are themselves
+        # explicit filesystem paths (or wildcard '*') so logical IDs cannot
+        # alias local directories by coincidence.
+        if actor.has_repo_permission("*", required_permission):
+            return True
+
+        for key in actor.repository_permissions:
+            if key == "*":
+                continue
+            key_is_path = (
+                os.path.isabs(key)
+                or "\\" in key
+                or key.startswith("./")
+                or key.startswith(".\\")
+                or (len(key) >= 2 and key[1] == ":")
+            )
+            if not key_is_path:
+                continue
+            try:
+                if Path(key).resolve() == resolved_target and actor.has_repo_permission(
+                    key, required_permission
+                ):
+                    return True
+            except (OSError, ValueError):
+                continue
+        return False
+
+    def check_repository_permission(
+        self,
+        actor: UserIdentity,
+        repository_id: str,
+        required_permission: RepositoryPermission,
+        *,
+        action_label: str = "access",
     ) -> AuthorizationDecision:
-        """Verify actor holds explicit read permission (or system ADMIN) for a repo."""
+        """Verify explicit per-repository permission using centralized engine rules.
+
+        External OIDC (Keycloak) identities—including ADMIN—never receive
+        implicit repository permissions.
+        """
         if not actor.is_authenticated:
             return AuthorizationDecision(
                 allowed=False,
@@ -431,7 +505,10 @@ class AuthorizationEngine:
         if not clean_repo:
             return AuthorizationDecision(
                 allowed=False,
-                reason="Repository identifier is required for read authorization",
+                reason=(
+                    f"Repository identifier is required for "
+                    f"{action_label} authorization"
+                ),
                 violations=["Missing repository identifier"],
             )
 
@@ -439,38 +516,141 @@ class AuthorizationEngine:
             return AuthorizationDecision(
                 allowed=True,
                 reason=(
-                    f"System administrator '{actor.actor_id}' authorized to read "
-                    f"repository '{clean_repo}'"
+                    f"System administrator '{actor.actor_id}' authorized to "
+                    f"{action_label} repository '{clean_repo}'"
                 ),
             )
 
-        if actor.has_repo_permission(clean_repo, RepositoryPermission.READ):
+        if self._has_canonical_repo_permission(actor, clean_repo, required_permission):
             return AuthorizationDecision(
                 allowed=True,
                 reason=(
-                    f"Actor '{actor.actor_id}' authorized to read repository "
-                    f"'{clean_repo}'"
+                    f"Actor '{actor.actor_id}' authorized "
+                    f"({required_permission.value}) "
+                    f"for repository '{clean_repo}'"
                 ),
             )
 
         msg = (
-            f"Actor '{actor.actor_id}' lacks read permission for repository "
-            f"'{clean_repo}'."
+            f"Actor '{actor.actor_id}' lacks '{required_permission.value}' permission "
+            f"for repository '{clean_repo}'."
         )
         return AuthorizationDecision(allowed=False, reason=msg, violations=[msg])
 
-    def enforce_can_read_repository(
-        self, actor: UserIdentity, repository_id: str
+    def enforce_repository_permission(
+        self,
+        actor: UserIdentity,
+        repository_id: str,
+        required_permission: RepositoryPermission,
+        *,
+        action_label: str,
     ) -> None:
-        """Raise authorization error if actor cannot read repository data."""
-        decision = self.check_can_read_repository(actor, repository_id)
+        """Enforce centralized repository permission and audit denials."""
+        decision = self.check_repository_permission(
+            actor,
+            repository_id,
+            required_permission,
+            action_label=action_label,
+        )
         if not decision.allowed:
             if not actor.is_authenticated:
                 raise IdentityVerificationError(decision.reason)
             self._audit_denial(
                 actor,
                 decision.reason,
-                action="read_repository",
+                action=action_label,
                 repository_id=repository_id,
             )
             raise RepositoryPermissionError(decision.reason)
+
+    def check_can_write_repository(
+        self, actor: UserIdentity, repository_id: str
+    ) -> AuthorizationDecision:
+        """Verify actor holds explicit WRITE permission on a repository."""
+        return self.check_repository_permission(
+            actor,
+            repository_id,
+            RepositoryPermission.WRITE,
+            action_label="write_repository",
+        )
+
+    def enforce_can_write_repository(
+        self, actor: UserIdentity, repository_id: str
+    ) -> None:
+        """Raise RepositoryPermissionError unless actor holds repo WRITE access."""
+        self.enforce_repository_permission(
+            actor,
+            repository_id,
+            RepositoryPermission.WRITE,
+            action_label="write_repository",
+        )
+
+    def check_can_execute_repository(
+        self, actor: UserIdentity, repository_id: str
+    ) -> AuthorizationDecision:
+        """Verify actor holds explicit execution-capable (WRITE) permission on a repo.
+
+        Distinct from READ, TRIAGE, APPROVE, and RELEASE permissions; Keycloak
+        ADMIN cannot bypass explicit repository ACLs.
+        """
+        return self.check_repository_permission(
+            actor,
+            repository_id,
+            RepositoryPermission.WRITE,
+            action_label="execute_repository",
+        )
+
+    def enforce_can_execute_repository(
+        self, actor: UserIdentity, repository_id: str
+    ) -> None:
+        """Raise RepositoryPermissionError unless actor is authorized to execute."""
+        self.enforce_repository_permission(
+            actor,
+            repository_id,
+            RepositoryPermission.WRITE,
+            action_label="execute_repository",
+        )
+
+    def check_can_review_repository(
+        self, actor: UserIdentity, repository_id: str
+    ) -> AuthorizationDecision:
+        """Verify actor holds review permission (distinct from APPROVE/RELEASE)."""
+        return self.check_repository_permission(
+            actor,
+            repository_id,
+            RepositoryPermission.TRIAGE,
+            action_label="review_repository",
+        )
+
+    def enforce_can_review_repository(
+        self, actor: UserIdentity, repository_id: str
+    ) -> None:
+        """Raise RepositoryPermissionError unless actor is authorized to run reviews."""
+        self.enforce_repository_permission(
+            actor,
+            repository_id,
+            RepositoryPermission.TRIAGE,
+            action_label="review_repository",
+        )
+
+    def check_can_read_repository(
+        self, actor: UserIdentity, repository_id: str
+    ) -> AuthorizationDecision:
+        """Verify actor holds explicit read permission (or system ADMIN) for a repo."""
+        return self.check_repository_permission(
+            actor,
+            repository_id,
+            RepositoryPermission.READ,
+            action_label="read_repository",
+        )
+
+    def enforce_can_read_repository(
+        self, actor: UserIdentity, repository_id: str
+    ) -> None:
+        """Raise authorization error if actor cannot read repository data."""
+        self.enforce_repository_permission(
+            actor,
+            repository_id,
+            RepositoryPermission.READ,
+            action_label="read_repository",
+        )

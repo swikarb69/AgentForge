@@ -1,7 +1,12 @@
 """API endpoints for implementation planning and plan validation."""
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 
+from backend.app.api.dependencies import (
+    enforce_route_repo_permission,
+    resolve_optional_route_actor,
+)
+from backend.app.approval.identity import RepositoryPermission
 from backend.app.planning.models import (
     CreatePlanRequest,
     ImplementationPlan,
@@ -20,8 +25,18 @@ planning_engine = PlanningEngine()
     summary="Generate a validated deterministic implementation plan for an issue",
     status_code=status.HTTP_200_OK,
 )
-def create_plan(payload: CreatePlanRequest) -> ImplementationPlan:
+async def create_plan(
+    payload: CreatePlanRequest,
+    request: Request,
+) -> ImplementationPlan:
     """Generate an implementation plan from repository and issue context."""
+    actor = await resolve_optional_route_actor(request)
+    enforce_route_repo_permission(
+        actor,
+        payload.repository_path,
+        RepositoryPermission.WRITE,
+        action_label="create_plan",
+    )
     try:
         return planning_engine.create_plan(
             repository_path=payload.repository_path,
@@ -47,8 +62,12 @@ def create_plan(payload: CreatePlanRequest) -> ImplementationPlan:
     summary="Validate an existing implementation plan",
     status_code=status.HTTP_200_OK,
 )
-def validate_plan(payload: ValidatePlanRequest) -> PlanValidation:
+async def validate_plan(
+    payload: ValidatePlanRequest,
+    request: Request,
+) -> PlanValidation:
     """Validate structural and dependency rules of an implementation plan."""
+    await resolve_optional_route_actor(request)
     try:
         return planning_engine.validate_plan(plan=payload.plan)
     except ValueError as err:

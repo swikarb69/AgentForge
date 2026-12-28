@@ -615,20 +615,54 @@ class SqliteIdentityStore:
             if not self._is_memory:
                 conn.close()
 
-        return [
-            IdentityAuditRecord(
-                event_id=str(r["event_id"]),
-                event_type=str(r["event_type"]),
-                actor_id=str(r["actor_id"]),
-                issuer=r["issuer"],
-                subject=r["subject"],
-                outcome=str(r["outcome"]),
-                reason=r["reason"],
-                metadata=json.loads(str(r["metadata_json"])),
-                created_at=str(r["created_at"]),
+        return [self._row_to_audit_unlocked(r) for r in rows]
+
+    @staticmethod
+    def _row_to_audit_unlocked(r: sqlite3.Row) -> IdentityAuditRecord:
+        return IdentityAuditRecord(
+            event_id=str(r["event_id"]),
+            event_type=str(r["event_type"]),
+            actor_id=str(r["actor_id"]),
+            issuer=r["issuer"],
+            subject=r["subject"],
+            outcome=str(r["outcome"]),
+            reason=r["reason"],
+            metadata=json.loads(str(r["metadata_json"])),
+            created_at=str(r["created_at"]),
+        )
+
+    def list_users(
+        self,
+        authorizing_actor: UserIdentity,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[StoredUserRecord]:
+        """List internal AgentForge user records (ADMIN only)."""
+        if not authorizing_actor.is_authenticated:
+            raise IdentityVerificationError("Authorizing actor is not authenticated.")
+        if ApprovalRole.ADMIN not in authorizing_actor.roles:
+            raise UnauthorizedApproverError(
+                "Only an authenticated ADMIN may list directory users."
             )
-            for r in rows
-        ]
+
+        safe_limit = max(1, min(int(limit), 500))
+        safe_offset = max(0, int(offset))
+        conn = self._connect()
+        try:
+            with self._lock:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM users
+                    ORDER BY created_at ASC, actor_id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (safe_limit, safe_offset),
+                ).fetchall()
+                return [self._row_to_user_unlocked(conn, row) for row in rows]
+        finally:
+            if not self._is_memory:
+                conn.close()
 
     # ------------------------------------------------------------------
     # User & Permission Persistence
@@ -1205,10 +1239,9 @@ class SqliteIdentityStore:
         reason: str = "Administrative unlink",
     ) -> None:
         """Deactivate an existing external identity link and record an audit event."""
-        if (
-            not authorizing_actor.is_authenticated
-            or ApprovalRole.ADMIN not in authorizing_actor.roles
-        ):
+        if not authorizing_actor.is_authenticated:
+            raise IdentityVerificationError("Authorizing actor is not authenticated.")
+        if ApprovalRole.ADMIN not in authorizing_actor.roles:
             raise UnauthorizedApproverError(
                 "Only an authenticated ADMIN may unlink external identities."
             )
@@ -1216,50 +1249,67 @@ class SqliteIdentityStore:
         clean_sub = subject.strip()
         now = datetime.now(UTC).isoformat()
 
-        conn = self._connect()
-        try:
-            with self._lock:
-                if conn.in_transaction:
-                    conn.commit()
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    row = conn.execute(
-                        """
-                        SELECT link_id, actor_id FROM external_identities
-                        WHERE issuer = ? AND subject = ? AND is_active = 1
-                        """,
-                        (clean_iss, clean_sub),
-                    ).fetchone()
-                    if row is None:
-                        raise ApprovalValidationError(
-                            "No active external identity link found to unlink."
-                        )
-                    actor_id = str(row["actor_id"])
-                    conn.execute(
-                        """
-                        UPDATE external_identities
-                        SET is_active = 0, unlinked_by = ?, unlinked_at = ?
-                        WHERE link_id = ?
-                        """,
-                        (authorizing_actor.actor_id, now, str(row["link_id"])),
-                    )
-                    revoked_cur = conn.execute(
-                        """
-                        DELETE FROM bff_sessions
-                        WHERE actor_id = ? AND issuer = ? AND subject = ?
-                        """,
-                        (actor_id, clean_iss, clean_sub),
-                    )
-                    revoked_sessions = int(revoked_cur.rowcount or 0)
-                    conn.commit()
-                except Exception:
+        actor_id: str | None = None
+        revoked_sessions = 0
+        for attempt in range(10):
+            conn = self._connect()
+            try:
+                with self._lock:
                     if conn.in_transaction:
-                        conn.rollback()
-                    raise
-        finally:
-            if not self._is_memory:
-                conn.close()
+                        conn.commit()
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        row = conn.execute(
+                            """
+                            SELECT link_id, actor_id FROM external_identities
+                            WHERE issuer = ? AND subject = ? AND is_active = 1
+                            """,
+                            (clean_iss, clean_sub),
+                        ).fetchone()
+                        if row is None:
+                            raise ApprovalValidationError(
+                                "No active external identity link found to unlink."
+                            )
+                        actor_id = str(row["actor_id"])
+                        conn.execute(
+                            """
+                            UPDATE external_identities
+                            SET is_active = 0, unlinked_by = ?, unlinked_at = ?
+                            WHERE link_id = ?
+                            """,
+                            (authorizing_actor.actor_id, now, str(row["link_id"])),
+                        )
+                        revoked_cur = conn.execute(
+                            """
+                            DELETE FROM bff_sessions
+                            WHERE actor_id = ? AND issuer = ? AND subject = ?
+                            """,
+                            (actor_id, clean_iss, clean_sub),
+                        )
+                        revoked_sessions = int(revoked_cur.rowcount or 0)
+                        conn.commit()
+                        break
+                    except Exception:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        raise
+            except sqlite3.OperationalError as exc:
+                if (
+                    "locked" in str(exc).lower() or "busy" in str(exc).lower()
+                ) and attempt < 9:
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
+                raise
+            finally:
+                if not self._is_memory:
+                    conn.close()
+        else:
+            raise IdentityVerificationError(
+                "Unable to unlink identity due to SQLite lock contention."
+            )
 
+        if actor_id is None:
+            raise IdentityVerificationError("Unlink failed without resolved actor_id.")
         self.record_audit_event(
             event_type="identity_unlinked",
             actor_id=actor_id,
@@ -1281,10 +1331,9 @@ class SqliteIdentityStore:
         reason: str,
     ) -> StoredUserRecord:
         """Disable an internal user account, revoke active BFF sessions, and audit."""
-        if (
-            not authorizing_actor.is_authenticated
-            or ApprovalRole.ADMIN not in authorizing_actor.roles
-        ):
+        if not authorizing_actor.is_authenticated:
+            raise IdentityVerificationError("Authorizing actor is not authenticated.")
+        if ApprovalRole.ADMIN not in authorizing_actor.roles:
             raise UnauthorizedApproverError(
                 "Only an authenticated ADMIN may disable accounts."
             )
@@ -1294,56 +1343,87 @@ class SqliteIdentityStore:
             raise ApprovalValidationError("A non-empty reason is required to disable.")
         now = datetime.now(UTC).isoformat()
 
-        conn = self._connect()
-        try:
-            with self._lock:
-                row = conn.execute(
-                    "SELECT * FROM users WHERE actor_id = ?",
-                    (clean_target,),
-                ).fetchone()
-                if row is None:
-                    raise ApprovalValidationError(
-                        f"User '{clean_target}' does not exist."
-                    )
-                conn.execute(
-                    """
-                    UPDATE users
-                    SET is_disabled = 1, disabled_at = ?, disabled_by = ?,
-                        disabled_reason = ?, updated_at = ?
-                    WHERE actor_id = ?
-                    """,
-                    (
-                        now,
-                        authorizing_actor.actor_id,
-                        clean_reason,
-                        now,
-                        clean_target,
-                    ),
-                )
-                conn.execute(
-                    "DELETE FROM bff_sessions WHERE actor_id = ?",
-                    (clean_target,),
-                )
-                conn.commit()
-                updated = conn.execute(
-                    "SELECT * FROM users WHERE actor_id = ?",
-                    (clean_target,),
-                ).fetchone()
-                if updated is None:
-                    raise ApprovalValidationError(
-                        f"User '{clean_target}' disappeared during update."
-                    )
-                record = self._row_to_user_unlocked(conn, updated)
-        finally:
-            if not self._is_memory:
-                conn.close()
+        record: StoredUserRecord | None = None
+        revoked_sessions = 0
+        for attempt in range(10):
+            conn = self._connect()
+            try:
+                with self._lock:
+                    if conn.in_transaction:
+                        conn.commit()
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        row = conn.execute(
+                            "SELECT * FROM users WHERE actor_id = ?",
+                            (clean_target,),
+                        ).fetchone()
+                        if row is None:
+                            raise ApprovalValidationError(
+                                f"User '{clean_target}' does not exist."
+                            )
+                        conn.execute(
+                            """
+                            UPDATE users
+                            SET is_disabled = 1, disabled_at = ?, disabled_by = ?,
+                                disabled_reason = ?, updated_at = ?
+                            WHERE actor_id = ?
+                            """,
+                            (
+                                now,
+                                authorizing_actor.actor_id,
+                                clean_reason,
+                                now,
+                                clean_target,
+                            ),
+                        )
+                        revoked_cur = conn.execute(
+                            "DELETE FROM bff_sessions WHERE actor_id = ?",
+                            (clean_target,),
+                        )
+                        revoked_sessions = int(revoked_cur.rowcount or 0)
+                        updated = conn.execute(
+                            "SELECT * FROM users WHERE actor_id = ?",
+                            (clean_target,),
+                        ).fetchone()
+                        if updated is None:
+                            raise ApprovalValidationError(
+                                f"User '{clean_target}' disappeared during update."
+                            )
+                        record = self._row_to_user_unlocked(conn, updated)
+                        conn.commit()
+                        break
+                    except Exception:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        raise
+            except sqlite3.OperationalError as exc:
+                if (
+                    "locked" in str(exc).lower() or "busy" in str(exc).lower()
+                ) and attempt < 9:
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
+                raise
+            finally:
+                if not self._is_memory:
+                    conn.close()
+        else:
+            raise IdentityVerificationError(
+                "Unable to disable account due to SQLite lock contention."
+            )
 
+        if record is None:
+            raise IdentityVerificationError(
+                "Account disablement failed without user record."
+            )
         self.record_audit_event(
             event_type="account_disabled",
             actor_id=clean_target,
             outcome="success",
             reason=clean_reason,
-            metadata={"disabled_by": authorizing_actor.actor_id},
+            metadata={
+                "disabled_by": authorizing_actor.actor_id,
+                "revoked_sessions": revoked_sessions,
+            },
         )
         return record
 

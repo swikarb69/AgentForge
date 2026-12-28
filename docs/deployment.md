@@ -74,3 +74,31 @@ AgentForge backend services can be built and deployed locally via Docker Compose
    ```bash
    docker compose down
    ```
+
+---
+
+## 4. Full-Stack Frontend Reverse-Proxy Deployment
+
+For running the React SPA together with the FastAPI BFF on a single origin (`http://localhost:3000`):
+
+### Local Development (FastAPI + Vite Dev Proxy)
+```bash
+# Terminal 1: FastAPI backend on 127.0.0.1:8000
+uvicorn backend.app.main:app --reload --port 8000
+
+# Terminal 2: Frontend dev server on 127.0.0.1:3000 (proxies /api/* -> 127.0.0.1:8000)
+cd frontend
+npm install
+npm run dev
+```
+
+When testing Keycloak OIDC locally with the Vite proxy, configure `APP_PUBLIC_BASE_URL=http://localhost:3000` so the OIDC callback returns to `http://localhost:3000/api/v1/auth/callback` (matching `deploy/keycloak/agentforge-realm.json`).
+
+### Containerized Production-Style Reverse Proxy
+`docker-compose.frontend.yml` serves the compiled static SPA via `nginxinc/nginx-unprivileged` and proxies `/api/*` using `deploy/nginx/agentforge.conf`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.frontend.yml up -d
+```
+
+Terminate HTTPS/TLS upstream in front of Nginx and enable HSTS (`Strict-Transport-Security`) when exposing publicly. Never use `docker compose down -v` in production or against live volumes.

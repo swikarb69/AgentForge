@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
-from fastapi import FastAPI, status
+from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
@@ -16,6 +16,7 @@ from starlette.responses import JSONResponse, Response
 from backend.app.api.routes import (
     approval,
     auth,
+    dashboard,
     debugging,
     execution,
     generation,
@@ -118,16 +119,26 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
             auth_header = request.headers.get("authorization", "")
             bearer_token = _extract_bearer_token(auth_header)
             session_cookie = request.cookies.get(settings.BFF_COOKIE_NAME)
-            if bearer_token is not None or session_cookie:
+            x_actor_hdr = request.headers.get("x-actor-token")
+            if bearer_token is not None or session_cookie or x_actor_hdr is not None:
                 try:
                     actor = await auth.resolve_authenticated_actor(
                         request,
                         authorization=auth_header or None,
-                        x_actor_token=request.headers.get("x-actor-token"),
+                        x_actor_token=x_actor_hdr,
                         x_csrf_token=request.headers.get("x-csrf-token"),
                     )
                     request.state.oidc_actor = actor
-                    return await call_next(request)
+                except HTTPException as http_exc:
+                    if http_exc.status_code == status.HTTP_403_FORBIDDEN:
+                        return JSONResponse(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            content={"detail": str(http_exc.detail)},
+                        )
+                    return JSONResponse(
+                        status_code=http_exc.status_code,
+                        content={"detail": str(http_exc.detail)},
+                    )
                 except Exception:
                     # Reject invalid OIDC credentials cleanly unless a valid
                     # gateway X-API-Key was explicitly provided alongside
@@ -152,6 +163,8 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
                             },
                             headers={"WWW-Authenticate": "Bearer"},
                         )
+                else:
+                    return await call_next(request)
 
         if not api_key_fallback_allowed:
             return JSONResponse(
@@ -179,6 +192,7 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
                 content={"detail": "Invalid or missing API key"},
             )
 
+        request.state.api_key_authenticated = True
         return await call_next(request)
 
 
@@ -244,6 +258,7 @@ app.add_middleware(
 
 # Register API routers
 app.include_router(auth.router)
+app.include_router(dashboard.router)
 app.include_router(repositories.router)
 app.include_router(issues.router)
 app.include_router(planning.router)

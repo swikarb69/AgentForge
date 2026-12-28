@@ -281,6 +281,32 @@ class SqliteGovernanceStore:
                 """,
                 (datetime.now(UTC).isoformat(),),
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS resource_ownership (
+                    resource_type TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    repository_ref TEXT NOT NULL,
+                    secondary_repo_ref TEXT,
+                    owner_actor_id TEXT,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (resource_type, resource_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_resource_ownership_repo
+                ON resource_ownership (repository_ref, resource_type)
+                """
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+                VALUES (4, 'governance_store_v4_resource_ownership', ?)
+                """,
+                (datetime.now(UTC).isoformat(),),
+            )
             conn.commit()
 
     # ------------------------------------------------------------------
@@ -910,3 +936,116 @@ class SqliteGovernanceStore:
             ReleaseExecutionRecord.model_validate_json(str(r["result_json"]))
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Persistent cross-worker resource ownership tracking
+    # ------------------------------------------------------------------
+
+    def record_resource_ownership(
+        self,
+        *,
+        resource_type: str,
+        resource_id: str,
+        repository_ref: str,
+        secondary_repo_ref: str | None = None,
+        owner_actor_id: str | None = None,
+    ) -> None:
+        """Persist immutable resource -> repository ownership mapping in SQLite."""
+        clean_type = resource_type.strip().lower()
+        clean_id = resource_id.strip()
+        clean_repo = repository_ref.strip()
+        clean_sec = secondary_repo_ref.strip() if secondary_repo_ref else None
+        if not clean_type or not clean_id or not clean_repo:
+            raise ApprovalError(
+                "resource_type, resource_id, and repository_ref are required."
+            )
+        now_iso = datetime.now(UTC).isoformat()
+        conn = self._connect()
+        try:
+            with self._lock:
+                if conn.in_transaction:
+                    conn.commit()
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    existing = conn.execute(
+                        """
+                        SELECT repository_ref, secondary_repo_ref
+                        FROM resource_ownership
+                        WHERE resource_type = ? AND resource_id = ?
+                        """,
+                        (clean_type, clean_id),
+                    ).fetchone()
+                    if existing is not None:
+                        if str(existing["repository_ref"]) != clean_repo or (
+                            clean_sec is not None
+                            and existing["secondary_repo_ref"] not in (None, clean_sec)
+                        ):
+                            raise ApprovalError(
+                                f"Resource ownership collision for "
+                                f"'{clean_type}:{clean_id}'."
+                            )
+                        conn.commit()
+                        return
+
+                    conn.execute(
+                        """
+                        INSERT INTO resource_ownership (
+                            resource_type,
+                            resource_id,
+                            repository_ref,
+                            secondary_repo_ref,
+                            owner_actor_id,
+                            created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            clean_type,
+                            clean_id,
+                            clean_repo,
+                            clean_sec,
+                            owner_actor_id,
+                            now_iso,
+                        ),
+                    )
+                    conn.commit()
+                except Exception:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+        finally:
+            if not self._is_memory:
+                conn.close()
+
+    def get_resource_ownership(
+        self,
+        resource_type: str,
+        resource_id: str,
+    ) -> tuple[str, str | None] | None:
+        """Retrieve persisted (repository_ref, secondary_repo_ref) if registered."""
+        clean_type = resource_type.strip().lower()
+        clean_id = resource_id.strip()
+        if not clean_type or not clean_id:
+            return None
+        conn = self._connect()
+        try:
+            with self._lock:
+                row = conn.execute(
+                    """
+                    SELECT repository_ref, secondary_repo_ref
+                    FROM resource_ownership
+                    WHERE resource_type = ? AND resource_id = ?
+                    """,
+                    (clean_type, clean_id),
+                ).fetchone()
+        finally:
+            if not self._is_memory:
+                conn.close()
+        if row is None:
+            return None
+        sec = (
+            str(row["secondary_repo_ref"])
+            if row["secondary_repo_ref"] is not None
+            else None
+        )
+        return str(row["repository_ref"]), sec

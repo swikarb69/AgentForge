@@ -1,6 +1,7 @@
 """Debugging service providing API orchestration and session management."""
 
 from pathlib import Path
+from typing import Any
 
 from backend.app.debugging.models import (
     RepairAttempt,
@@ -21,9 +22,11 @@ class DebuggingService:
         controller: BoundedRepairController | None = None,
         execution_service: ExecutionService | None = None,
         generation_service: GenerationService | None = None,
+        governance_store: Any | None = None,
     ) -> None:
         self.execution_service = execution_service or ExecutionService()
         self.generation_service = generation_service
+        self.governance_store = governance_store
         self.controller = controller or BoundedRepairController(
             execution_service=self.execution_service
         )
@@ -32,6 +35,23 @@ class DebuggingService:
     def get_repair(self, repair_id: str) -> RepairResult | None:
         """Retrieve stored repair result by ID."""
         return self._repairs.get(repair_id)
+
+    def get_repair_repository(
+        self,
+        repair_id: str,
+        *,
+        governance_store: Any | None = None,
+    ) -> str | None:
+        """Return repository path for a repair run, consulting persistent ownership."""
+        repair = self._repairs.get(repair_id)
+        if repair is not None:
+            return repair.repository_path
+        active_store = governance_store or self.governance_store
+        if active_store is not None:
+            owned = active_store.get_resource_ownership("repair", repair_id)
+            if owned is not None:
+                return str(owned[0])
+        return None
 
     def list_repairs(self) -> list[RepairResult]:
         """List all stored repair run results."""
@@ -48,6 +68,9 @@ class DebuggingService:
         self,
         request: RepairRequest,
         plan: ImplementationPlan | None = None,
+        *,
+        owner_actor_id: str | None = None,
+        governance_store: Any | None = None,
     ) -> RepairResult:
         """Initiate bounded automated repair session for a failed execution."""
         repo_path = Path(request.repository_path).resolve()
@@ -68,4 +91,12 @@ class DebuggingService:
         )
 
         self._repairs[result.repair_id] = result
+        active_store = governance_store or self.governance_store
+        if active_store is not None:
+            active_store.record_resource_ownership(
+                resource_type="repair",
+                resource_id=result.repair_id,
+                repository_ref=str(repo_path),
+                owner_actor_id=owner_actor_id,
+            )
         return result

@@ -1746,6 +1746,7 @@ def test_keycloak_realm_configuration_security_and_scopes() -> None:
 
     assert web_c["redirectUris"] == [
         "http://localhost:8000/api/v1/auth/callback",
+        "http://localhost:3000/api/v1/auth/callback",
         "http://localhost:3000/auth/callback",
     ]
     assert all("*" not in u for u in web_c["redirectUris"])

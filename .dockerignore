@@ -16,3 +16,11 @@ data/
 docs/
 *.md
 !README.md
+frontend/node_modules/
+frontend/dist/
+frontend/playwright-report/
+frontend/test-results/
+*.db
+*.db-wal
+*.db-shm
+*.log

@@ -171,6 +171,7 @@ class ReviewService:
         generation_service: Any | None = None,
         execution_service: Any | None = None,
         debugging_service: Any | None = None,
+        governance_store: Any | None = None,
     ) -> None:
         self.static_analyzer = static_analyzer or DeterministicStaticAnalyzer()
         self.security_analyzer = security_analyzer or SecurityAnalyzer()
@@ -183,11 +184,33 @@ class ReviewService:
         self.generation_service = generation_service
         self.execution_service = execution_service
         self.debugging_service = debugging_service
+        self.governance_store = governance_store
         self._reviews: dict[str, ReviewReport] = {}
+        self._repos_by_review_id: dict[str, list[str]] = {}
 
     def get_review(self, review_id: str) -> ReviewReport | None:
         """Retrieve stored review report by ID."""
         return self._reviews.get(review_id)
+
+    def get_review_repositories(
+        self,
+        review_id: str,
+        *,
+        governance_store: Any | None = None,
+    ) -> list[str]:
+        """Return associated repository identifiers for a stored review."""
+        repos = list(self._repos_by_review_id.get(review_id, []))
+        active_store = governance_store or self.governance_store
+        if not repos and active_store is not None:
+            owned = active_store.get_resource_ownership("review", review_id)
+            if owned is not None:
+                repos.append(str(owned[0]))
+                if owned[1] and str(owned[1]) not in repos:
+                    repos.append(str(owned[1]))
+        report = self._reviews.get(review_id)
+        if report is not None and report.repository_path not in repos:
+            repos.append(report.repository_path)
+        return repos
 
     def list_reviews(self) -> list[ReviewReport]:
         """List all stored review reports."""
@@ -232,10 +255,31 @@ class ReviewService:
         plan: ImplementationPlan | None = None,
         verification_report: VerificationReport | None = None,
         repair_result: Any | None = None,
+        *,
+        owner_actor_id: str | None = None,
+        governance_store: Any | None = None,
     ) -> ReviewReport:
         """Execute full review pipeline and return aggregated ReviewReport."""
         start_time = time.perf_counter()
         repo_path = Path(request.repository_path).resolve()
+        sec_repo = (
+            request.repository_id.strip()
+            if request.repository_id and request.repository_id.strip()
+            else None
+        )
+        recorded_repos = [str(repo_path)]
+        if sec_repo:
+            recorded_repos.append(sec_repo)
+        self._repos_by_review_id[request.review_id] = recorded_repos
+        active_store = governance_store or self.governance_store
+        if active_store is not None:
+            active_store.record_resource_ownership(
+                resource_type="review",
+                resource_id=request.review_id,
+                repository_ref=str(repo_path),
+                secondary_repo_ref=sec_repo,
+                owner_actor_id=owner_actor_id,
+            )
         analyzers_run: list[str] = []
 
         # 1. Resolve upstream artifacts if IDs are provided

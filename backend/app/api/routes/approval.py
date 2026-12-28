@@ -60,8 +60,9 @@ class CreateApprovalRequestPayload(BaseModel):
     artifact_binding: ArtifactBinding = Field(
         description="Bound artifact cryptographic hashes"
     )
-    actor_token: str = Field(
-        description="Authentication token or actor ID of requester",
+    actor_token: str | None = Field(
+        default=None,
+        description="Authentication token or actor ID (optional for BFF/header auth)",
     )
     policy: ApprovalPolicy | None = Field(
         default=None, description="Optional custom approval policy"
@@ -86,7 +87,10 @@ class CreateApprovalRequestPayload(BaseModel):
 class DecisionPayload(BaseModel):
     """Payload to submit a human approval decision."""
 
-    actor_token: str = Field(description="Authentication token or actor ID of approver")
+    actor_token: str | None = Field(
+        default=None,
+        description="Authentication token or actor ID (optional for BFF/header auth)",
+    )
     outcome: DecisionOutcome = Field(description="Decision outcome")
     comments: str | None = Field(
         default=None, description="Optional reviewer remarks or rationale"
@@ -111,8 +115,9 @@ class DecisionPayload(BaseModel):
 class RevocationPayload(BaseModel):
     """Payload to revoke a previously granted approval."""
 
-    actor_token: str = Field(
-        description="Authentication token or actor ID of revoking actor"
+    actor_token: str | None = Field(
+        default=None,
+        description="Authentication token or actor ID (optional for BFF/header auth)",
     )
     reason: str = Field(description="Detailed explanation for revocation")
     metadata: dict[str, Any] = Field(
@@ -123,8 +128,9 @@ class RevocationPayload(BaseModel):
 class ReleasePayload(BaseModel):
     """Payload to trigger a controlled release operation."""
 
-    actor_token: str = Field(
-        description="Authentication token or actor ID of release operator"
+    actor_token: str | None = Field(
+        default=None,
+        description="Authentication token or actor ID (optional for BFF/header auth)",
     )
     dry_run: bool = Field(
         default=False, description="Simulate release without upstream PR creation"
@@ -156,6 +162,27 @@ class AuditIntegrityResponse(BaseModel):
         default_factory=list, description="Integrity violation descriptions"
     )
     total_events: int = Field(description="Total recorded events in chain")
+
+
+class ApprovalArtifactResponse(BaseModel):
+    """Sanitized vault patch artifact details exposed to authorized readers."""
+
+    approval_id: str = Field(description="Approval request identifier")
+    repository_id: str = Field(description="Authorized repository identifier")
+    release_candidate_id: str = Field(description="Release candidate identifier")
+    artifact_id: str = Field(description="Immutable server vault artifact identifier")
+    artifact_version: int = Field(description="Artifact version in vault")
+    artifact_type: str = Field(description="Artifact classification")
+    patch_sha256: str = Field(
+        description="Verified SHA-256 hex digest of patch_content"
+    )
+    evidence_digest: str = Field(description="Verified digest of bound evidence")
+    plan_id: str | None = Field(default=None)
+    generation_id: str | None = Field(default=None)
+    repair_id: str | None = Field(default=None)
+    authorized_files: list[str] = Field(default_factory=list)
+    patch_content: str = Field(description="Exact UTF-8 unified diff patch bytes")
+    created_at: str = Field(description="Artifact creation timestamp")
 
 
 # ============================================================================
@@ -252,7 +279,7 @@ async def _authenticate_write_actor(
             header_tok = bearer_raw or (
                 x_actor_token.strip() if x_actor_token else None
             )
-            if header_tok is not None and header_tok != cleaned_body:
+            if header_tok is None or header_tok != cleaned_body:
                 raise IdentityVerificationError(
                     "Conflicting actor authentication credentials supplied."
                 )
@@ -264,7 +291,9 @@ async def _authenticate_write_actor(
             raise IdentityVerificationError("Authentication credentials are required.")
         return await approval_service.authenticate_actor(body_token)
 
-    return await approval_service.authenticate_actor(body_token or "")
+    if not body_token or not body_token.strip():
+        raise IdentityVerificationError("Authentication credentials are required.")
+    return await approval_service.authenticate_actor(body_token)
 
 
 @router.post(
@@ -418,6 +447,60 @@ async def get_approval_request(
             raise RepositoryPermissionError(
                 "Access denied or resource not found."
             ) from None
+    except Exception as err:
+        handle_approval_exception(err)
+        raise
+
+
+@router.get(
+    "/requests/{approval_id}/artifact",
+    response_model=ApprovalArtifactResponse,
+    summary="Inspect bound immutable patch artifact for an approval request",
+)
+async def get_approval_request_artifact(
+    approval_id: str,
+    request: Request,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    x_actor_token: Annotated[str | None, Header(alias="X-Actor-Token")] = None,
+) -> ApprovalArtifactResponse:
+    """Return verified bound patch content after enforcing repository READ ACL."""
+    try:
+        actor = await _authenticate_read_actor(
+            request=request,
+            authorization=authorization,
+            x_actor_token=x_actor_token,
+        )
+        try:
+            stored = approval_service.get_request_artifact(approval_id, actor=actor)
+        except (ApprovalNotFoundError, RepositoryPermissionError):
+            raise RepositoryPermissionError(
+                "Access denied or resource not found."
+            ) from None
+        except ArtifactVaultError as err:
+            if "not found" in str(err).lower():
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Bound patch artifact is not stored in the vault.",
+                ) from None
+            raise
+        return ApprovalArtifactResponse(
+            approval_id=approval_id,
+            repository_id=stored.repository_id,
+            release_candidate_id=stored.candidate_id,
+            artifact_id=stored.artifact_id,
+            artifact_version=stored.artifact_version,
+            artifact_type=stored.artifact_type.value,
+            patch_sha256=stored.patch_sha256,
+            evidence_digest=stored.evidence_digest,
+            plan_id=stored.plan_id,
+            generation_id=stored.generation_id,
+            repair_id=stored.repair_id,
+            authorized_files=list(stored.evidence.authorized_files),
+            patch_content=stored.patch_content,
+            created_at=stored.created_at,
+        )
+    except HTTPException:
+        raise
     except Exception as err:
         handle_approval_exception(err)
         raise
