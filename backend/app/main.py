@@ -199,6 +199,9 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Execute startup configuration validation and shutdown lifecycle tasks."""
+    generation.generation_service.ensure_open()
+    debugging.debugging_service.ensure_open()
+
     errors = settings.validate_configuration()
     if errors:
         msg = f"Configuration validation failed: {'; '.join(errors)}"
@@ -212,8 +215,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.APP_VERSION,
         settings.ENVIRONMENT,
     )
-    yield
-    logger.info("AgentForge shutting down.")
+    try:
+        yield
+    finally:
+        await generation.generation_service.aclose()
+        await debugging.debugging_service.aclose()
+        logger.info("AgentForge shutting down.")
 
 
 class HealthResponse(BaseModel):

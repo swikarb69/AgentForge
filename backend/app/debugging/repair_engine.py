@@ -36,6 +36,7 @@ class RepairProposalEngine:
         validator: PatchValidator | None = None,
         patch_builder: PatchBuilder | None = None,
     ) -> None:
+        self._owns_default_provider = provider is None
         self.provider = (
             provider
             if provider is not None

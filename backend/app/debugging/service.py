@@ -64,6 +64,31 @@ class DebuggingService:
             return None
         return repair.attempts
 
+    async def aclose(self) -> None:
+        """Close provider resources held by debugging repair components."""
+        engine = getattr(self.controller, "repair_proposal_engine", None)
+        provider = getattr(engine, "provider", None)
+        if provider is not None:
+            aclose = getattr(provider, "aclose", None)
+            if callable(aclose):
+                await aclose()
+        if self.generation_service is not None:
+            await self.generation_service.aclose()
+
+    def ensure_open(self) -> None:
+        """Reinitialize closed default debugging repair provider across lifespans."""
+        from backend.app.core.config import settings
+        from backend.app.generation.provider import get_provider
+
+        engine = getattr(self.controller, "repair_proposal_engine", None)
+        provider = getattr(engine, "provider", None)
+        if (
+            engine is not None
+            and getattr(engine, "_owns_default_provider", False)
+            and getattr(provider, "_closed", False)
+        ):
+            engine.provider = get_provider(settings.effective_ai_provider)
+
     async def start_repair(
         self,
         request: RepairRequest,

@@ -1303,3 +1303,335 @@ async def test_gemini_outer_generation_timeout_in_seconds(
     )
     with pytest.raises(TimeoutError, match=r"timed out after 1\.0s"):
         await provider.generate(request, {})
+
+
+@pytest.mark.anyio
+async def test_gemini_default_constructs_owned_httpx_client_and_closes(
+    sample_plan: ImplementationPlan,
+) -> None:
+    """Default construction creates a provider-owned httpx.AsyncClient and closes it."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    fake_genai_client = MagicMock()
+    fake_genai_client.aio.aclose = AsyncMock()
+    fake_genai_client.close = MagicMock()
+
+    with patch("google.genai.Client", return_value=fake_genai_client) as mock_cls:
+        provider = ProviderFactory.create(
+            "gemini",
+            api_key="mocked-gemini-test-key",
+        )
+        assert isinstance(provider, GeminiCodeGenerationProvider)
+        opts = mock_cls.call_args.kwargs.get("http_options")
+        assert opts is not None
+        assert opts.api_version == "v1beta"
+        assert opts.timeout == 60_000
+        assert isinstance(opts.httpx_async_client, httpx.AsyncClient)
+        assert opts.httpx_async_client is provider._http_client
+        assert provider._owns_http_client is True
+        assert not opts.httpx_async_client.is_closed
+
+        await provider.aclose()
+        assert opts.httpx_async_client.is_closed
+        fake_genai_client.aio.aclose.assert_awaited_once()
+        fake_genai_client.close.assert_called_once()
+
+        # Idempotent second close
+        await provider.aclose()
+        fake_genai_client.aio.aclose.assert_awaited_once()
+
+        # Fail closed when generating after explicit close
+        req = GenerationRequest(
+            generation_id="GEN-CLOSED",
+            plan=sample_plan,
+            repository_path="/workspace/test",
+            permitted_files=["app/auth.py"],
+        )
+        with pytest.raises(RuntimeError, match="has been closed"):
+            await provider.generate(req, {"prompt": "test"})
+
+
+@pytest.mark.anyio
+async def test_gemini_async_context_manager_and_external_client_ownership() -> None:
+    """Async context manager closes owned clients but preserves external ones."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    fake_genai_client = MagicMock()
+    fake_genai_client.aio.aclose = AsyncMock()
+    fake_genai_client.close = MagicMock()
+
+    # 1. Provider-owned client closed by `async with`
+    with patch("google.genai.Client", return_value=fake_genai_client):
+        async with GeminiCodeGenerationProvider(
+            api_key="mocked-gemini-test-key"
+        ) as owned_provider:
+            owned_http = owned_provider._http_client
+            assert owned_http is not None
+            assert not owned_http.is_closed
+        assert owned_http.is_closed
+
+    # 2. Externally owned http_client MUST NOT be closed by provider.aclose()
+    async with httpx.AsyncClient() as external_http:
+        with patch("google.genai.Client", return_value=fake_genai_client):
+            provider = GeminiCodeGenerationProvider(
+                api_key="mocked-gemini-test-key",
+                http_client=external_http,
+            )
+            assert provider._owns_http_client is False
+            await provider.aclose()
+            assert not external_http.is_closed
+
+
+@pytest.mark.anyio
+async def test_gemini_network_error_retries_and_auth_error_fails_fast(
+    sample_plan: ImplementationPlan,
+) -> None:
+    """Network errors retry with backoff and redacted errors; 401 fails fast."""
+    secret_key = "secret-gemini-never-log"  # noqa: S105
+    net_attempts = 0
+
+    def network_fail_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal net_attempts
+        net_attempts += 1
+        raise httpx.ConnectError(
+            f"DNS lookup failed using {secret_key}", request=request
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(network_fail_handler)
+    ) as net_client:
+        provider = GeminiCodeGenerationProvider(
+            api_key=secret_key,
+            max_attempts=2,
+            initial_delay=0.001,
+            http_client=net_client,
+        )
+        req = GenerationRequest(
+            generation_id="GEN-NET-ERR",
+            plan=sample_plan,
+            repository_path="/workspace/test",
+            permitted_files=["app/auth.py"],
+        )
+        with pytest.raises(RuntimeError, match="Gemini API"):
+            await provider.generate(req, {"prompt": "test"})
+        assert net_attempts == 2
+
+    auth_attempts = 0
+
+    def auth_fail_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal auth_attempts
+        auth_attempts += 1
+        return httpx.Response(
+            401, json={"error": {"message": f"Invalid key {secret_key}"}}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(auth_fail_handler)
+    ) as auth_client:
+        auth_provider = GeminiCodeGenerationProvider(
+            api_key=secret_key,
+            max_attempts=3,
+            initial_delay=0.001,
+            http_client=auth_client,
+        )
+        with pytest.raises(RuntimeError, match="authentication failed") as exc_info:
+            await auth_provider.generate(
+                GenerationRequest(
+                    generation_id="GEN-AUTH-ERR",
+                    plan=sample_plan,
+                    repository_path="/workspace/test",
+                    permitted_files=["app/auth.py"],
+                ),
+                {"prompt": "test"},
+            )
+        assert auth_attempts == 1
+        assert secret_key not in str(exc_info.value)
+
+
+@pytest.mark.anyio
+async def test_generation_service_closes_transient_and_default_providers(
+    tmp_path: Any,
+    sample_plan: ImplementationPlan,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GenerationService closes transient per-request providers even on error."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    auth_file = repo_dir / "app" / "auth.py"
+    auth_file.parent.mkdir(parents=True)
+    auth_file.write_text("def verify_token(token: str):\n    return True\n")
+
+    from pydantic import SecretStr
+
+    from backend.app.core.config import settings
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", SecretStr("mocked-gemini-key"))
+
+    def fail_transport(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"error": {"message": "Forbidden"}})
+
+    owned_http = httpx.AsyncClient(transport=httpx.MockTransport(fail_transport))
+    fake_client = MagicMock()
+    fake_client.aio.aclose = AsyncMock()
+    fake_client.close = MagicMock()
+    transient = GeminiCodeGenerationProvider(
+        api_key="mocked-gemini-key",
+        max_attempts=1,
+        http_client=owned_http,
+    )
+    transient._owns_http_client = True
+
+    service = GenerationService()
+    with patch("backend.app.generation.service.get_provider", return_value=transient):
+        result = await service.generate_code(
+            CreateGenerationRequest(
+                repository_path=str(repo_dir),
+                plan=sample_plan,
+                provider_type="gemini",
+            )
+        )
+    assert result.status.value == "failed"
+    assert owned_http.is_closed
+
+    # Default mock provider remains unaffected by aclose / ensure_open
+    mock_svc = GenerationService(provider=MockCodeGenerationProvider())
+    await mock_svc.aclose()
+    mock_svc.ensure_open()
+    assert isinstance(mock_svc.generator.provider, MockCodeGenerationProvider)
+
+    # Lifespan shutdown closes route-level owned providers and reopens safely
+    from backend.app.api.routes import generation as gen_routes
+    from backend.app.main import app, lifespan
+
+    orig_gen_svc = gen_routes.generation_service
+    test_owned = GeminiCodeGenerationProvider(api_key="mocked-gemini-key")
+    test_http = test_owned._http_client
+    assert test_http is not None
+    gen_routes.generation_service = GenerationService(provider=test_owned)
+    gen_routes.generation_service._owns_default_generator = True
+    try:
+        async with lifespan(app):
+            assert not test_http.is_closed
+        assert test_http.is_closed
+    finally:
+        gen_routes.generation_service = orig_gen_svc
+
+
+@pytest.mark.anyio
+async def test_gemini_aclose_closes_owned_http_even_if_sdk_close_raises() -> None:
+    """Owned httpx.AsyncClient closes even when SDK aclose() raises."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    failing_sdk = MagicMock()
+    failing_sdk.aio.aclose = AsyncMock(side_effect=RuntimeError("sdk close error"))
+    failing_sdk.close = MagicMock()
+
+    with patch("google.genai.Client", return_value=failing_sdk):
+        provider = GeminiCodeGenerationProvider(api_key="mocked-gemini-key")
+        owned_http = provider._http_client
+        assert owned_http is not None
+        assert not owned_http.is_closed
+
+        with pytest.raises(RuntimeError, match="sdk close error"):
+            await provider.aclose()
+        assert owned_http.is_closed
+
+
+@pytest.mark.anyio
+async def test_gemini_concurrent_requests_isolate_client_lifecycle(
+    tmp_path: Any,
+    sample_plan: ImplementationPlan,
+) -> None:
+    """Concurrent singleton requests share open client; transient override closes."""
+    from unittest.mock import patch
+
+    import anyio
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    auth_file = repo_dir / "app" / "auth.py"
+    auth_file.parent.mkdir(parents=True)
+    auth_file.write_text("def verify_token(token: str):\n    return True\n")
+
+    payload_json = json.dumps(
+        {
+            "changes": [
+                {
+                    "path": "app/auth.py",
+                    "change_type": "modify",
+                    "content": "def verify(): return True\n",
+                }
+            ]
+        }
+    )
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": payload_json}]}}]},
+        )
+
+    shared_http = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))
+    shared_provider = GeminiCodeGenerationProvider(
+        api_key="mocked-gemini-key",
+        http_client=shared_http,
+    )
+    shared_provider._owns_http_client = True
+
+    transient_http = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))
+    transient_provider = GeminiCodeGenerationProvider(
+        api_key="mocked-gemini-key",
+        http_client=transient_http,
+    )
+    transient_provider._owns_http_client = True
+
+    service = GenerationService(provider=shared_provider)
+    results: list[str] = []
+
+    async def run_shared() -> None:
+        res = await service.generate_code(
+            CreateGenerationRequest(repository_path=str(repo_dir), plan=sample_plan)
+        )
+        results.append(res.provider_type)
+
+    async def run_transient() -> None:
+        res = await service.generate_code(
+            CreateGenerationRequest(
+                repository_path=str(repo_dir),
+                plan=sample_plan,
+                provider_type="gemini",
+            )
+        )
+        results.append(f"transient:{res.provider_type}")
+
+    with patch(
+        "backend.app.generation.service.get_provider", return_value=transient_provider
+    ):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_shared)
+            tg.start_soon(run_shared)
+            tg.start_soon(run_transient)
+
+    assert sorted(results) == ["gemini", "gemini", "transient:gemini"]
+    assert not shared_http.is_closed
+    assert transient_http.is_closed
+    await service.aclose()
+    assert shared_http.is_closed
+
+
+def test_debugging_ensure_open_preserves_custom_injected_provider() -> None:
+    """DebuggingService.ensure_open() must not clobber externally injected providers."""
+    from backend.app.debugging.repair_controller import BoundedRepairController
+    from backend.app.debugging.repair_engine import RepairProposalEngine
+    from backend.app.debugging.service import DebuggingService
+
+    custom_provider = GeminiCodeGenerationProvider(api_key="mocked-gemini-key")
+    custom_provider._closed = True
+    engine = RepairProposalEngine(provider=custom_provider)
+    dbg_svc = DebuggingService(
+        controller=BoundedRepairController(repair_proposal_engine=engine)
+    )
+    dbg_svc.ensure_open()
+    assert dbg_svc.controller.repair_proposal_engine.provider is custom_provider

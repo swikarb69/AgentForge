@@ -1,6 +1,7 @@
 """Provider abstractions and implementations for code generation."""
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -49,6 +50,18 @@ class CodeGenerationProvider(ABC):
             List of GeneratedFileChange proposals.
         """
         ...
+
+    async def aclose(self) -> None:
+        """Release any provider-owned network or client resources."""
+        return None
+
+    async def __aenter__(self) -> "CodeGenerationProvider":
+        """Enter async context manager returning this provider."""
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        """Close provider-owned resources upon exiting async context."""
+        await self.aclose()
 
 
 class MockCodeGenerationProvider(CodeGenerationProvider):
@@ -438,10 +451,26 @@ class GeminiCodeGenerationProvider(CodeGenerationProvider):
             else float(settings.AI_TIMEOUT_SECONDS)
         )
 
+        self._closed: bool = False
+        self._http_client: httpx.AsyncClient | None = http_client
+        self._owns_http_client: bool = False
+        self._owns_client: bool = False
+
         if client is not None:
             self._client = client
         else:
             from google.genai import Client, types
+
+            # Use explicit httpx.AsyncClient transport by default so google-genai
+            # avoids aiohttp/aiodns DNS failures on Windows while preserving TLS
+            # verification, timeouts, and Linux/container compatibility.
+            effective_http_client = http_client
+            if effective_http_client is None:
+                effective_http_client = httpx.AsyncClient(
+                    timeout=self._timeout_seconds if self._timeout_seconds else None
+                )
+                self._http_client = effective_http_client
+                self._owns_http_client = True
 
             timeout_ms = (
                 int(self._timeout_seconds * 1000) if self._timeout_seconds else None
@@ -450,12 +479,38 @@ class GeminiCodeGenerationProvider(CodeGenerationProvider):
             http_opts = types.HttpOptions(
                 api_version="v1beta",
                 timeout=timeout_ms,
-                httpx_async_client=http_client,
+                httpx_async_client=effective_http_client,
             )
             self._client = Client(
                 api_key=self._api_key,
                 http_options=http_opts,
             )
+            self._owns_client = True
+
+    async def aclose(self) -> None:
+        """Close provider-owned HTTP and SDK clients without touching external ones."""
+        if self._closed:
+            return
+        self._closed = True
+
+        try:
+            if self._owns_client and self._client is not None:
+                aio_client = getattr(self._client, "aio", None)
+                aio_aclose = getattr(aio_client, "aclose", None) if aio_client else None
+                if callable(aio_aclose):
+                    maybe_coro = aio_aclose()
+                    if inspect.isawaitable(maybe_coro):
+                        await maybe_coro
+                sync_close = getattr(self._client, "close", None)
+                if callable(sync_close):
+                    sync_close()
+        finally:
+            if (
+                self._owns_http_client
+                and self._http_client is not None
+                and not getattr(self._http_client, "is_closed", False)
+            ):
+                await self._http_client.aclose()
 
     @property
     def provider_type(self) -> str:
@@ -480,6 +535,8 @@ class GeminiCodeGenerationProvider(CodeGenerationProvider):
             raise ValueError(
                 "Gemini API key is not configured. Set GEMINI_API_KEY in environment."
             )
+        if self._closed:
+            raise RuntimeError("GeminiCodeGenerationProvider has been closed.")
 
         prompt = context_payload.get("prompt", "")
         timeout = (
