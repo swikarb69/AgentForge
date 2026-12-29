@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import concurrent.futures
+import re
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from backend.app.approval.identity import ApprovalRole, UserIdentity
 from backend.app.core.config import Settings, settings
@@ -430,14 +433,301 @@ def test_main_app_rate_limit_integration_and_config_validation() -> None:
 
 
 def test_nginx_tls_edge_template_contains_limit_req() -> None:
-    """Verify production Nginx TLS template enforces edge rate limiting cleanly."""
+    """Verify production Nginx TLS template enforces edge rate limit & clean XFF."""
     tpl = Path("deploy/nginx/agentforge-tls.conf.template").read_text(encoding="utf-8")
     assert "limit_req_zone $binary_remote_addr zone=agentforge_auth_edge" in tpl
     assert "limit_req_zone $binary_remote_addr zone=agentforge_api_edge" in tpl
     assert "limit_req_status 429;" in tpl
     assert "limit_req zone=agentforge_auth_edge" in tpl
     assert "limit_req zone=agentforge_api_edge" in tpl
+    assert "location ~* ^/api/v1/auth/(login|callback)/?$" in tpl
+    assert "$proxy_add_x_forwarded_for" not in tpl
+    assert "proxy_set_header X-Forwarded-For $remote_addr;" in tpl
+    assert 'proxy_set_header Forwarded "";' in tpl
 
-    # Confirm middleware constant imported cleanly
-    assert APIKeyAuthMiddleware is not None
-    assert SimpleNamespace is not None
+    edge_auth_re = re.compile(r"^/api/v1/auth/(login|callback)/?$", re.IGNORECASE)
+    for should_match in (
+        "/api/v1/auth/login",
+        "/api/v1/auth/login/",
+        "/api/v1/auth/callback",
+        "/api/v1/auth/callback/",
+        "/api/v1/AUTH/LOGIN",
+        "/api/v1/Auth/Callback/",
+    ):
+        assert edge_auth_re.fullmatch(should_match) is not None
+    for should_not_match in (
+        "/api/v1/auth/session",
+        "/api/v1/auth/logout",
+        "/api/v1/auth/me",
+        "/api/v1/auth/users",
+        "/api/v1/auth/login/extra",
+    ):
+        assert edge_auth_re.fullmatch(should_not_match) is None
+
+
+def test_private_network_spoof_and_prod_compose_subnet_pin() -> None:
+    """Production Compose pins narrow proxy subnet and blocks 10.20.30.40 -> 8.8.8.8."""
+    import yaml
+
+    prod_doc = yaml.safe_load(
+        Path("docker-compose.prod.yml").read_text(encoding="utf-8")
+    )
+    internal_net = prod_doc["networks"]["agentforge-internal"]
+    assert internal_net.get("internal") is True
+    ipam_subnets = [
+        cfg["subnet"] for cfg in internal_net["ipam"]["config"] if "subnet" in cfg
+    ]
+    assert ipam_subnets == ["${AGENTFORGE_INTERNAL_SUBNET:-172.30.10.0/24}"]
+
+    env_list = prod_doc["services"]["agentforge"]["environment"]
+    proxy_entry = next(
+        e for e in env_list if str(e).startswith("RATE_LIMIT_TRUSTED_PROXIES=")
+    )
+    for broad in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "0.0.0.0/0"):
+        assert broad not in proxy_entry
+    assert "172.30.10.0/24" in proxy_entry
+
+    # Exact demonstrated spoof regression: 10.20.30.40 client spoofing 8.8.8.8
+    prod_trusted = parse_trusted_proxy_networks(["172.30.10.0/24"])
+    scope_vpn_spoof = {
+        "type": "http",
+        "client": ("172.30.10.6", 44444),
+        "headers": [(b"x-forwarded-for", b"8.8.8.8, 10.20.30.40, 172.30.10.5")],
+    }
+    assert extract_client_ip(scope_vpn_spoof, prod_trusted) == "10.20.30.40"
+
+    # Untrusted X-Real-IP and direct untrusted peer headers remain ignored
+    scope_untrusted = {
+        "type": "http",
+        "client": ("10.20.30.40", 44444),
+        "headers": [
+            (b"x-forwarded-for", b"8.8.8.8"),
+            (b"x-real-ip", b"1.1.1.1"),
+        ],
+    }
+    assert extract_client_ip(scope_untrusted, prod_trusted) == "10.20.30.40"
+
+
+def test_ipv4_mapped_ipv6_client_and_proxy_normalization() -> None:
+    """IPv4-mapped IPv6 addresses normalize consistently with IPv4 CIDRs."""
+    trusted = parse_trusted_proxy_networks(["172.30.10.0/24"])
+
+    # Trusted proxy connecting via IPv4-mapped IPv6 unwraps cleanly and matches CIDR
+    mapped_proxy_scope = {
+        "type": "http",
+        "client": ("::ffff:172.30.10.6", 51000),
+        "headers": [(b"x-forwarded-for", b"203.0.113.5, ::ffff:172.30.10.3")],
+    }
+    assert extract_client_ip(mapped_proxy_scope, trusted) == "203.0.113.5"
+
+    # Normal IPv4 in same trusted subnet behaves identically
+    v4_proxy_scope = {
+        "type": "http",
+        "client": ("172.30.10.6", 51000),
+        "headers": [(b"x-forwarded-for", b"203.0.113.5, 172.30.10.3")],
+    }
+    assert extract_client_ip(v4_proxy_scope, trusted) == "203.0.113.5"
+
+    # Untrusted ::ffff:<client> shares exact IPv4 identity & ignores spoof headers
+    untrusted_mapped = {
+        "type": "http",
+        "client": ("::ffff:198.51.100.42", 52000),
+        "headers": [(b"x-forwarded-for", b"9.9.9.9")],
+    }
+    assert extract_client_ip(untrusted_mapped, trusted) == "198.51.100.42"
+
+    # Native IPv6 address remains canonical IPv6
+    native_v6 = {
+        "type": "http",
+        "client": ("172.30.10.6", 52000),
+        "headers": [(b"x-forwarded-for", b"2001:0db8::1, 172.30.10.3")],
+    }
+    assert extract_client_ip(native_v6, trusted) == "2001:db8::1"
+
+    # Invalid mapped input fails safely to unknown / peer IP
+    bad_mapped = {"type": "http", "client": ("::ffff:999.999.1.1", 52000)}
+    assert extract_client_ip(bad_mapped, trusted) == "unknown"
+
+
+def test_expensive_repository_and_issue_context_routes_enforced() -> None:
+    """Repo search and issue context classify as ai_expensive (20/60s), not 120."""
+    expensive_paths = (
+        "/api/v1/repositories/search",
+        "/api/v1/issues/context",
+        "/api/v1/generation/create",
+        "/api/v1/debugging/repair",
+        "/api/v1/execution/create",
+        "/api/v1/planning/create",
+        "/api/v1/reviews/create",
+        "/api/v1/reviews",
+        "/api/v1/issues/analyze",
+        "/api/v1/repositories/analyze",
+        "/api/v1/repositories/%73earch",
+        "/api/v1/issues/%63ontext/",
+        "http://testserver//api/v1//repositories/search/",
+    )
+    for raw in expensive_paths:
+        # Check normalized / decoded path behavior as seen by ASGI server
+        cleaned = (
+            raw.replace("http://testserver", "").replace("%73", "s").replace("%63", "c")
+        )
+        policy = classify_actor_policy("POST", cleaned)
+        assert policy is not None
+        assert policy.name == "ai_expensive", f"Unexpected policy for {raw}: {policy}"
+        assert policy.max_requests == settings.RATE_LIMIT_EXPENSIVE_MAX
+        assert policy.max_requests != settings.RATE_LIMIT_DEFAULT_MAX
+
+    # Real app route enforcement: URL-encoded + trailing variants hit expensive quota
+    reset_rate_limit_store()
+    saved = _override_settings(RATE_LIMIT_EXPENSIVE_MAX=2, RATE_LIMIT_DEFAULT_MAX=50)
+    try:
+        with TestClient(app) as client:
+            r1 = client.post(
+                "/api/v1/repositories/search",
+                json={"repository_path": ".", "query": "main", "limit": 1},
+            )
+            r2 = client.post(
+                "/api/v1/issues/%63ontext",
+                json={"repository_path": ".", "title": "test", "description": "desc"},
+            )
+            r3 = client.post(
+                "/api/v1/repositories/%73earch",
+                json={"repository_path": ".", "query": "main", "limit": 1},
+            )
+            assert r1.headers["X-RateLimit-Limit"] == "2"
+            assert r2.headers["X-RateLimit-Limit"] == "2"
+            assert r3.status_code == 429
+
+            # Unexpected HTTP methods cannot invoke repo search or generation handlers
+            reset_rate_limit_store()
+            assert client.get("/api/v1/repositories/search").status_code == 405
+            assert client.put("/api/v1/generation/create", json={}).status_code == 405
+    finally:
+        reset_rate_limit_store()
+        _restore_settings(saved)
+
+
+def test_oidc_api_key_fallback_and_actor_identity_separation() -> None:
+    """Valid fallback X-API-Key sets api_key_authenticated without impersonation."""
+    from unittest.mock import AsyncMock, patch
+
+    saved = _override_settings(
+        OIDC_ENABLED=True,
+        API_KEY_AUTH_ENABLED=True,
+        API_KEY=SecretStr("valid-service-key-secret"),
+        RATE_LIMIT_ENABLED=True,
+        RATE_LIMIT_EXPENSIVE_MAX=2,
+        RATE_LIMIT_DEFAULT_MAX=2,
+        RATE_LIMIT_TRUSTED_PROXIES=[],
+    )
+    try:
+        store = SqliteRateLimitStore(db_path=":memory:")
+        sub_app = FastAPI()
+        seen_auth_states: list[tuple[bool, object]] = []
+
+        @sub_app.get("/api/v1/ping")
+        def _ping(request: Request) -> dict[str, bool]:
+            seen_auth_states.append(
+                (
+                    bool(getattr(request.state, "api_key_authenticated", False)),
+                    getattr(request.state, "oidc_actor", None),
+                )
+            )
+            return {"ok": True}
+
+        sub_app.add_middleware(ActorRateLimitMiddleware, store=store)
+        sub_app.add_middleware(APIKeyAuthMiddleware)
+        sub_app.add_middleware(IngressRateLimitMiddleware, store=store)
+        client = TestClient(sub_app)
+
+        # 1. Invalid Bearer + Valid X-API-Key passes fallback cleanly
+        with patch(
+            "backend.app.api.routes.auth.resolve_authenticated_actor",
+            new=AsyncMock(side_effect=RuntimeError("invalid jwt")),
+        ):
+            r_fb = client.get(
+                "/api/v1/ping",
+                headers={
+                    "Authorization": "Bearer forged.jwt.token",
+                    "X-API-Key": "valid-service-key-secret",
+                    "X-Actor-Token": "admin_user",
+                },
+            )
+            assert r_fb.status_code == 200
+            assert seen_auth_states[-1] == (True, None)
+
+            # Invalid API key fallback rejects cleanly with 401 and sets nothing
+            r_bad = client.get(
+                "/api/v1/ping",
+                headers={
+                    "Authorization": "Bearer forged.jwt.token",
+                    "X-API-Key": "wrong-key",
+                },
+            )
+            assert r_bad.status_code == 401
+
+        # 2. Separate bucket from verified OIDC actor on the same client IP
+        oidc_actor = UserIdentity(
+            actor_id="oidc-alice",
+            username="alice",
+            display_name="Alice",
+            roles=[ApprovalRole.REQUESTER],
+            is_authenticated=True,
+            auth_provider="keycloak",
+        )
+        with patch(
+            "backend.app.api.routes.auth.resolve_authenticated_actor",
+            new=AsyncMock(return_value=oidc_actor),
+        ):
+            o1 = client.get(
+                "/api/v1/ping", headers={"Authorization": "Bearer real.oidc.jwt"}
+            )
+            o2 = client.get(
+                "/api/v1/ping", headers={"Authorization": "Bearer real.oidc.jwt"}
+            )
+            o3 = client.get(
+                "/api/v1/ping", headers={"Authorization": "Bearer real.oidc.jwt"}
+            )
+            assert o1.status_code == 200
+            assert o2.status_code == 200
+            assert o3.status_code == 429
+
+        # API-key service client still has remaining quota (1/2 used earlier)
+        r_svc = client.get(
+            "/api/v1/ping", headers={"X-API-Key": "valid-service-key-secret"}
+        )
+        assert r_svc.status_code == 200
+        assert r_svc.headers["X-RateLimit-Remaining"] == "0"
+    finally:
+        _restore_settings(saved)
+
+
+def test_multiprocess_sqlite_cold_init_and_concurrency() -> None:
+    """Multiple OS processes starting cold share one SQLite DB without over-admit."""
+    worker_code = (
+        "import sys; "
+        "from backend.app.core.rate_limit import "
+        "RateLimitPolicy, SqliteRateLimitStore; "
+        "p = RateLimitPolicy(name='ai_expensive', max_requests=5, "
+        "window_seconds=60, identity_mode='actor_or_ip', fail_closed=True); "
+        "s = SqliteRateLimitStore(db_path=sys.argv[1]); "
+        "print(sum(1 for _ in range(8) "
+        "if s.check_and_increment(p, subject_key='actor:mp').allowed))"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        db_path = str(Path(td) / "mp_unit.db")
+        procs = [
+            subprocess.Popen(  # noqa: S603
+                [sys.executable, "-c", worker_code, db_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(4)
+        ]
+        total_allowed = 0
+        for proc in procs:
+            out, err = proc.communicate(timeout=20)
+            assert proc.returncode == 0, err
+            total_allowed += int(out.strip())
+        assert total_allowed == 5

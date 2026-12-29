@@ -52,7 +52,9 @@ _EXPENSIVE_POST_PATHS: frozenset[str] = frozenset(
         "/api/v1/reviews/create",
         "/api/v1/reviews",
         "/api/v1/issues/analyze",
+        "/api/v1/issues/context",
         "/api/v1/repositories/analyze",
+        "/api/v1/repositories/search",
     }
 )
 
@@ -114,6 +116,19 @@ def parse_trusted_proxy_networks(cidrs: Sequence[str]) -> tuple[IPNetwork, ...]:
     return tuple(networks)
 
 
+def _normalize_ip_address(
+    raw: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse IP address and unwrap IPv4-mapped IPv6 addresses consistently."""
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
 def _is_trusted_ip(
     addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
     trusted_networks: tuple[IPNetwork, ...],
@@ -129,12 +144,13 @@ def extract_client_ip(
 
     Walks ``X-Forwarded-For`` from right to left only when the immediate TCP peer
     belongs to ``trusted_networks``, stopping at the first untrusted address.
+    Normalizes IPv4-mapped IPv6 addresses (``::ffff:a.b.c.d`` -> ``a.b.c.d``)
+    before CIDR matching and key emission.
     """
     client = scope.get("client")
     peer_raw = str(client[0]).strip() if client and client[0] else ""
-    try:
-        peer_addr = ipaddress.ip_address(peer_raw)
-    except ValueError:
+    peer_addr = _normalize_ip_address(peer_raw)
+    if peer_addr is None:
         return "unknown"
 
     if not trusted_networks or not _is_trusted_ip(peer_addr, trusted_networks):
@@ -150,9 +166,8 @@ def extract_client_ip(
                 chain.append(candidate)
 
     for candidate in reversed(chain):
-        try:
-            addr = ipaddress.ip_address(candidate)
-        except ValueError:
+        addr = _normalize_ip_address(candidate)
+        if addr is None:
             # Malformed untrusted spoof token cannot fragment rate-limit keys.
             return str(peer_addr)
         if not _is_trusted_ip(addr, trusted_networks):
@@ -160,9 +175,8 @@ def extract_client_ip(
 
     x_real_ip = headers.get("x-real-ip", "").strip()
     if x_real_ip:
-        try:
-            real_addr = ipaddress.ip_address(x_real_ip)
-        except ValueError:
+        real_addr = _normalize_ip_address(x_real_ip)
+        if real_addr is None:
             return str(peer_addr)
         if not _is_trusted_ip(real_addr, trusted_networks):
             return str(real_addr)

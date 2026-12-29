@@ -145,7 +145,7 @@ services:
       - OIDC_ALLOW_INSECURE_HTTP=false
       - RATE_LIMIT_ENABLED=true
       - RATE_LIMIT_FAIL_CLOSED=true
-      - RATE_LIMIT_TRUSTED_PROXIES=${RATE_LIMIT_TRUSTED_PROXIES:-["127.0.0.1/32","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"]}
+      - RATE_LIMIT_TRUSTED_PROXIES=${RATE_LIMIT_TRUSTED_PROXIES:-["172.30.10.0/24"]}
       - APP_PUBLIC_BASE_URL=${APP_PUBLIC_BASE_URL:?APP_PUBLIC_BASE_URL must be set to canonical HTTPS origin}
       - OIDC_REDIRECT_URI=${OIDC_REDIRECT_URI:-}
       - BFF_SESSION_ENABLED=true
@@ -266,6 +266,10 @@ networks:
   agentforge-internal:
     name: agentforge-internal
     internal: true
+    ipam:
+      driver: default
+      config:
+        - subnet: ${AGENTFORGE_INTERNAL_SUBNET:-172.30.10.0/24}
   broker-internal:
     name: broker-internal
     internal: true

@@ -312,6 +312,12 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
                             },
                             headers={"WWW-Authenticate": "Bearer"},
                         )
+                    logger.info(
+                        "Authenticated static API-key fallback request (path=%s).",
+                        request.url.path,
+                    )
+                    request.state.api_key_authenticated = True
+                    return await call_next(request)
                 else:
                     return await call_next(request)
 
