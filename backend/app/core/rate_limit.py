@@ -112,7 +112,18 @@ def parse_trusted_proxy_networks(cidrs: Sequence[str]) -> tuple[IPNetwork, ...]:
         cleaned = str(raw).strip()
         if not cleaned:
             continue
-        networks.append(ipaddress.ip_network(cleaned, strict=False))
+        net = ipaddress.ip_network(cleaned, strict=False)
+        if (
+            isinstance(net, ipaddress.IPv6Network)
+            and net.network_address.ipv4_mapped is not None
+            and net.prefixlen >= 96
+        ):
+            mapped_prefix = net.prefixlen - 96
+            net = ipaddress.ip_network(
+                f"{net.network_address.ipv4_mapped}/{mapped_prefix}",
+                strict=False,
+            )
+        networks.append(net)
     return tuple(networks)
 
 

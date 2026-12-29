@@ -2,10 +2,9 @@
 # AgentForge Hardened Production Docker Compose Stack
 # ==============================================================================
 # Target Architecture:
-#   Client HTTPS -> tls-proxy (8443) -> frontend (internal) -> agentforge (internal)
-#                                                                |
-#                                                                v
-#                                                       execution-broker -> docker-proxy
+#   Client HTTPS -> tls-proxy (8443, 172.30.10.250) --[/api/*]--> agentforge (internal)
+#                                                      \--[/]-----> frontend (internal)
+#   agentforge (internal) --> execution-broker -> docker-proxy
 #
 # Usage:
 #   docker compose -f docker-compose.prod.yml up -d
@@ -145,7 +144,7 @@ services:
       - OIDC_ALLOW_INSECURE_HTTP=false
       - RATE_LIMIT_ENABLED=true
       - RATE_LIMIT_FAIL_CLOSED=true
-      - RATE_LIMIT_TRUSTED_PROXIES=${RATE_LIMIT_TRUSTED_PROXIES:-["172.30.10.0/24"]}
+      - RATE_LIMIT_TRUSTED_PROXIES=${RATE_LIMIT_TRUSTED_PROXIES:-["172.30.10.250/32"]}
       - APP_PUBLIC_BASE_URL=${APP_PUBLIC_BASE_URL:?APP_PUBLIC_BASE_URL must be set to canonical HTTPS origin}
       - OIDC_REDIRECT_URI=${OIDC_REDIRECT_URI:-}
       - BFF_SESSION_ENABLED=true
@@ -247,9 +246,12 @@ services:
     depends_on:
       frontend:
         condition: service_healthy
+      agentforge:
+        condition: service_healthy
     networks:
-      - agentforge-internal
-      - edge-public
+      agentforge-internal:
+        ipv4_address: ${TLS_PROXY_INTERNAL_IP:-172.30.10.250}
+      edge-public: {}
     healthcheck:
       test: ["CMD", "curl", "-fsSk", "https://127.0.0.1:8443/healthz"]
       interval: 15s
@@ -270,6 +272,7 @@ networks:
       driver: default
       config:
         - subnet: ${AGENTFORGE_INTERNAL_SUBNET:-172.30.10.0/24}
+          ip_range: ${AGENTFORGE_INTERNAL_IP_RANGE:-172.30.10.0/25}
   broker-internal:
     name: broker-internal
     internal: true

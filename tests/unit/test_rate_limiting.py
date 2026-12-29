@@ -443,7 +443,12 @@ def test_nginx_tls_edge_template_contains_limit_req() -> None:
     assert "location ~* ^/api/v1/auth/(login|callback)/?$" in tpl
     assert "$proxy_add_x_forwarded_for" not in tpl
     assert "proxy_set_header X-Forwarded-For $remote_addr;" in tpl
+    assert "proxy_set_header X-Real-IP $remote_addr;" in tpl
     assert 'proxy_set_header Forwarded "";' in tpl
+    assert 'proxy_set_header True-Client-IP "";' in tpl
+    assert 'proxy_set_header X-Client-IP "";' in tpl
+    assert tpl.count("proxy_pass http://agentforge:8000;") == 2
+    assert tpl.count("proxy_pass http://frontend:8080;") == 1
 
     edge_auth_re = re.compile(r"^/api/v1/auth/(login|callback)/?$", re.IGNORECASE)
     for should_match in (
@@ -466,7 +471,9 @@ def test_nginx_tls_edge_template_contains_limit_req() -> None:
 
 
 def test_private_network_spoof_and_prod_compose_subnet_pin() -> None:
-    """Production Compose pins narrow proxy subnet and blocks 10.20.30.40 -> 8.8.8.8."""
+    """Production Compose pins tls-proxy /32 outside dynamic pool & blocks peers."""
+    import ipaddress
+
     import yaml
 
     prod_doc = yaml.safe_load(
@@ -474,57 +481,182 @@ def test_private_network_spoof_and_prod_compose_subnet_pin() -> None:
     )
     internal_net = prod_doc["networks"]["agentforge-internal"]
     assert internal_net.get("internal") is True
-    ipam_subnets = [
-        cfg["subnet"] for cfg in internal_net["ipam"]["config"] if "subnet" in cfg
-    ]
-    assert ipam_subnets == ["${AGENTFORGE_INTERNAL_SUBNET:-172.30.10.0/24}"]
+    ipam_cfg = internal_net["ipam"]["config"][0]
+    assert ipam_cfg["subnet"] == "${AGENTFORGE_INTERNAL_SUBNET:-172.30.10.0/24}"
+    assert ipam_cfg["ip_range"] == "${AGENTFORGE_INTERNAL_IP_RANGE:-172.30.10.0/25}"
+
+    # Verify static proxy IP is strictly inside subnet and outside dynamic ip_range
+    proxy_ip = ipaddress.IPv4Address("172.30.10.250")
+    subnet = ipaddress.IPv4Network("172.30.10.0/24")
+    dyn_pool = ipaddress.IPv4Network("172.30.10.0/25")
+    assert proxy_ip in subnet
+    assert proxy_ip not in dyn_pool
+
+    tls_svc = prod_doc["services"]["tls-proxy"]
+    assert (
+        tls_svc["networks"]["agentforge-internal"]["ipv4_address"]
+        == "${TLS_PROXY_INTERNAL_IP:-172.30.10.250}"
+    )
+    assert tls_svc["depends_on"]["agentforge"]["condition"] == "service_healthy"
+    assert tls_svc["depends_on"]["frontend"]["condition"] == "service_healthy"
+
+    # Zero public ports on backend/frontend; edge proxy binds HTTPS only
+    assert "ports" not in prod_doc["services"]["agentforge"]
+    assert "ports" not in prod_doc["services"]["frontend"]
+    assert "ports" not in prod_doc["services"]["execution-broker"]
 
     env_list = prod_doc["services"]["agentforge"]["environment"]
     proxy_entry = next(
         e for e in env_list if str(e).startswith("RATE_LIMIT_TRUSTED_PROXIES=")
     )
-    for broad in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "0.0.0.0/0"):
+    for broad in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "172.30.10.0/24",
+        "0.0.0.0/0",
+    ):
         assert broad not in proxy_entry
-    assert "172.30.10.0/24" in proxy_entry
+    assert '["172.30.10.250/32"]' in proxy_entry
 
-    # Exact demonstrated spoof regression: 10.20.30.40 client spoofing 8.8.8.8
-    prod_trusted = parse_trusted_proxy_networks(["172.30.10.0/24"])
-    scope_vpn_spoof = {
+    # Exact /32 proxy trusts ONLY tls-proxy (172.30.10.250) and ignores internal peers
+    prod_trusted = parse_trusted_proxy_networks(["172.30.10.250/32"])
+    scope_via_tls_proxy = {
         "type": "http",
-        "client": ("172.30.10.6", 44444),
-        "headers": [(b"x-forwarded-for", b"8.8.8.8, 10.20.30.40, 172.30.10.5")],
+        "client": ("172.30.10.250", 44444),
+        "headers": [(b"x-forwarded-for", b"10.20.30.40")],
     }
-    assert extract_client_ip(scope_vpn_spoof, prod_trusted) == "10.20.30.40"
+    assert extract_client_ip(scope_via_tls_proxy, prod_trusted) == "10.20.30.40"
 
-    # Untrusted X-Real-IP and direct untrusted peer headers remain ignored
+    # Requests directly from frontend (.3), broker (.4), or co-tenant (.99) NOT trusted
+    for internal_peer in ("172.30.10.3", "172.30.10.4", "172.30.10.99"):
+        scope_peer_spoof = {
+            "type": "http",
+            "client": (internal_peer, 44444),
+            "headers": [
+                (b"x-forwarded-for", b"8.8.8.8, 172.30.10.250"),
+                (b"x-real-ip", b"1.1.1.1"),
+                (b"forwarded", b"for=9.9.9.9"),
+                (b"true-client-ip", b"4.4.4.4"),
+            ],
+        }
+        assert extract_client_ip(scope_peer_spoof, prod_trusted) == internal_peer
+
+    # Direct external untrusted peer attempting header spoofing
     scope_untrusted = {
         "type": "http",
         "client": ("10.20.30.40", 44444),
         "headers": [
             (b"x-forwarded-for", b"8.8.8.8"),
             (b"x-real-ip", b"1.1.1.1"),
+            (b"forwarded", b"for=1.2.3.4"),
         ],
     }
     assert extract_client_ip(scope_untrusted, prod_trusted) == "10.20.30.40"
 
 
+def test_exact_proxy_trust_edge_cases_and_malformed_chains() -> None:
+    """Verify /32 proxy trust across mapped IPv6, malformed chains, and multi-hop."""
+    prod_trusted = parse_trusted_proxy_networks(["172.30.10.250/32"])
+
+    # 1. Exact IPv4-mapped IPv6 proxy is trusted; mapped co-tenant is rejected
+    assert (
+        extract_client_ip(
+            {
+                "type": "http",
+                "client": ("::ffff:172.30.10.250", 51000),
+                "headers": [(b"x-forwarded-for", b"::ffff:203.0.113.5")],
+            },
+            prod_trusted,
+        )
+        == "203.0.113.5"
+    )
+    assert (
+        extract_client_ip(
+            {
+                "type": "http",
+                "client": ("::ffff:172.30.10.3", 51000),
+                "headers": [(b"x-forwarded-for", b"203.0.113.5")],
+            },
+            prod_trusted,
+        )
+        == "172.30.10.3"
+    )
+
+    # Mapped IPv6 /128 CIDR config unwraps symmetrically to IPv4 /32
+    mapped_cidr_trusted = parse_trusted_proxy_networks(["::ffff:172.30.10.250/128"])
+    assert (
+        extract_client_ip(
+            {
+                "type": "http",
+                "client": ("172.30.10.250", 51000),
+                "headers": [(b"x-forwarded-for", b"203.0.113.9")],
+            },
+            mapped_cidr_trusted,
+        )
+        == "203.0.113.9"
+    )
+
+    # 2. Trusted proxy with malformed or empty headers fails safely to proxy IP
+    for bad_hdrs in (
+        [(b"x-forwarded-for", b"not-an-ip")],
+        [(b"x-forwarded-for", b"203.0.113.5, garbage-token")],
+        [(b"x-forwarded-for", b", ,")],
+        [(b"x-real-ip", b"malformed-ip")],
+        [(b"forwarded", b"for=8.8.8.8")],
+        [(b"true-client-ip", b"8.8.8.8"), (b"x-client-ip", b"1.1.1.1")],
+    ):
+        assert (
+            extract_client_ip(
+                {
+                    "type": "http",
+                    "client": ("172.30.10.250", 51000),
+                    "headers": bad_hdrs,
+                },
+                prod_trusted,
+            )
+            == "172.30.10.250"
+        )
+
+    # 3. Explicitly configured multi-hop chain [LB/32, tls-proxy/32] walks RTL safely
+    multi_hop_trusted = parse_trusted_proxy_networks(
+        ["198.51.100.10/32", "172.30.10.250/32"]
+    )
+    assert (
+        extract_client_ip(
+            {
+                "type": "http",
+                "client": ("172.30.10.250", 51000),
+                "headers": [
+                    (
+                        b"x-forwarded-for",
+                        b"8.8.8.8, 203.0.113.42, 198.51.100.10",
+                    )
+                ],
+            },
+            multi_hop_trusted,
+        )
+        == "203.0.113.42"
+    )
+
+
 def test_ipv4_mapped_ipv6_client_and_proxy_normalization() -> None:
     """IPv4-mapped IPv6 addresses normalize consistently with IPv4 CIDRs."""
-    trusted = parse_trusted_proxy_networks(["172.30.10.0/24"])
+    trusted = parse_trusted_proxy_networks(["172.30.10.250/32"])
 
     # Trusted proxy connecting via IPv4-mapped IPv6 unwraps cleanly and matches CIDR
     mapped_proxy_scope = {
         "type": "http",
-        "client": ("::ffff:172.30.10.6", 51000),
-        "headers": [(b"x-forwarded-for", b"203.0.113.5, ::ffff:172.30.10.3")],
+        "client": ("::ffff:172.30.10.250", 51000),
+        "headers": [(b"x-forwarded-for", b"203.0.113.5")],
     }
     assert extract_client_ip(mapped_proxy_scope, trusted) == "203.0.113.5"
 
-    # Normal IPv4 in same trusted subnet behaves identically
+    # Normal IPv4 trusted proxy behaves identically
     v4_proxy_scope = {
         "type": "http",
-        "client": ("172.30.10.6", 51000),
-        "headers": [(b"x-forwarded-for", b"203.0.113.5, 172.30.10.3")],
+        "client": ("172.30.10.250", 51000),
+        "headers": [(b"x-forwarded-for", b"203.0.113.5")],
     }
     assert extract_client_ip(v4_proxy_scope, trusted) == "203.0.113.5"
 
@@ -539,8 +671,8 @@ def test_ipv4_mapped_ipv6_client_and_proxy_normalization() -> None:
     # Native IPv6 address remains canonical IPv6
     native_v6 = {
         "type": "http",
-        "client": ("172.30.10.6", 52000),
-        "headers": [(b"x-forwarded-for", b"2001:0db8::1, 172.30.10.3")],
+        "client": ("172.30.10.250", 52000),
+        "headers": [(b"x-forwarded-for", b"2001:0db8::1")],
     }
     assert extract_client_ip(native_v6, trusted) == "2001:db8::1"
 

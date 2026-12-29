@@ -370,7 +370,7 @@ jobs:
           mkdir -p /tmp/ci-tls /tmp/ci-nginx-conf
           chmod 0755 /tmp/ci-tls /tmp/ci-nginx-conf
           openssl req -x509 -nodes -newkey rsa:2048 -keyout /tmp/ci-tls/tls.key -out /tmp/ci-tls/tls.crt -days 1 -subj "/CN=app.example.com"
-          python -c "import pathlib; t=pathlib.Path('deploy/nginx/agentforge-tls.conf.template').read_text().replace('\${NGINX_SERVER_NAME}','app.example.com').replace('http://frontend:8080','http://127.0.0.1:8080'); pathlib.Path('/tmp/ci-nginx-conf/default.conf').write_text(t)"
+          python -c "import pathlib; t=pathlib.Path('deploy/nginx/agentforge-tls.conf.template').read_text().replace('\${NGINX_SERVER_NAME}','app.example.com').replace('http://frontend:8080','http://127.0.0.1:8080').replace('http://agentforge:8000','http://127.0.0.1:8000'); pathlib.Path('/tmp/ci-nginx-conf/default.conf').write_text(t)"
           # Make only disposable CI test cert/key/conf readable by non-root nginx UID 101 on Linux runners.
           chmod 0644 /tmp/ci-tls/tls.crt /tmp/ci-tls/tls.key /tmp/ci-nginx-conf/default.conf
           docker run --rm --user 101:101 \
