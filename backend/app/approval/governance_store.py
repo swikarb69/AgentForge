@@ -108,6 +108,7 @@ class SqliteGovernanceStore:
             return self._mem_conn
         conn = sqlite3.connect(self._db_target, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn

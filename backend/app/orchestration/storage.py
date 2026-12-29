@@ -270,6 +270,7 @@ class SqliteWorkflowStore(WorkflowStore):
         )
         self._conn.row_factory = sqlite3.Row
         with self._thread_lock:
+            self._conn.execute("PRAGMA busy_timeout=30000;")
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._init_db()
