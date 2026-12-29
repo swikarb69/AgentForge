@@ -35,14 +35,22 @@ from backend.app.orchestration.transitions import (
 logger = logging.getLogger(__name__)
 
 _HEX_HASH_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
+_UNSAFE_STARTUP_STAGES = {
+    StageType.CONTROLLED_RELEASE,
+}
 
 
-def verify_artifact_integrity(run: WorkflowRun, context: WorkflowContext) -> None:
+def verify_artifact_integrity(
+    run: WorkflowRun,
+    context: WorkflowContext,
+    *,
+    artifact_vault: Any | None = None,
+) -> None:
     """Verify artifact presence and cryptographic integrity for completed stages.
 
     Raises:
         WorkflowArtifactIntegrityError: If required artifacts are missing,
-            malformed, or do not match disk sha256 checksums.
+            malformed, or do not match disk/vault sha256 checksums.
     """
     artifacts = context.artifacts
 
@@ -101,14 +109,68 @@ def verify_artifact_integrity(run: WorkflowRun, context: WorkflowContext) -> Non
             patch_file_path = context.shared_data.get("patch_path")
             if patch_file_path:
                 file_path = Path(patch_file_path)
-                if file_path.is_file():
-                    actual_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
-                    if actual_hash.lower() != patch_hash.lower():
-                        raise WorkflowArtifactIntegrityError(
-                            f"Artifact hash mismatch on disk for "
-                            f"'{stage_type.value}': expected "
-                            f"{patch_hash}, found {actual_hash}"
-                        )
+                if not file_path.is_file():
+                    raise WorkflowArtifactIntegrityError(
+                        f"Missing patch artifact on disk for "
+                        f"'{stage_type.value}': {file_path}"
+                    )
+                expected_disk_hash = patch_hash
+                if (
+                    artifacts.repair_patch_hash
+                    and artifacts.repair_id
+                    and artifacts.repair_id in file_path.name
+                ):
+                    expected_disk_hash = artifacts.repair_patch_hash
+                actual_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
+                if actual_hash.lower() != expected_disk_hash.lower():
+                    raise WorkflowArtifactIntegrityError(
+                        f"Artifact hash mismatch on disk for "
+                        f"'{stage_type.value}': expected "
+                        f"{expected_disk_hash}, found {actual_hash}"
+                    )
+
+            active_patch = context.shared_data.get("active_patch")
+            effective_hash = (
+                artifacts.repair_patch_hash
+                if (
+                    StageType.AUTOMATIC_REPAIR in run.completed_stages
+                    and artifacts.repair_patch_hash
+                )
+                else patch_hash
+            )
+            if isinstance(active_patch, str) and active_patch:
+                active_hash = hashlib.sha256(active_patch.encode("utf-8")).hexdigest()
+                if active_hash.lower() != effective_hash.lower():
+                    raise WorkflowArtifactIntegrityError(
+                        f"Active patch hash mismatch in context for "
+                        f"'{stage_type.value}': expected {effective_hash}, "
+                        f"found {active_hash}"
+                    )
+
+            if artifact_vault is not None and artifacts.active_artifact_id:
+                try:
+                    stored = artifact_vault.get_artifact(
+                        repository_id=context.repository_id,
+                        artifact_id=artifacts.active_artifact_id,
+                    )
+                except Exception as exc:
+                    raise WorkflowArtifactIntegrityError(
+                        f"Missing or corrupted vault artifact "
+                        f"'{artifacts.active_artifact_id}' for '{run.workflow_id}': "
+                        f"{exc}"
+                    ) from exc
+                if stored.patch_sha256.lower() != effective_hash.lower():
+                    raise WorkflowArtifactIntegrityError(
+                        f"Vault artifact hash mismatch for '{run.workflow_id}': "
+                        f"expected {effective_hash}, found {stored.patch_sha256}"
+                    )
+                if (
+                    artifacts.active_evidence_digest
+                    and stored.evidence_digest != artifacts.active_evidence_digest
+                ):
+                    raise WorkflowArtifactIntegrityError(
+                        f"Vault evidence digest mismatch for '{run.workflow_id}'"
+                    )
 
         elif stage_type == StageType.EXECUTION_VERIFICATION:
             if not artifacts.execution_id:
@@ -124,6 +186,21 @@ def verify_artifact_integrity(run: WorkflowRun, context: WorkflowContext) -> Non
                     raise WorkflowArtifactIntegrityError(
                         f"Invalid repair patch hash in workflow '{run.workflow_id}'"
                     )
+                patch_file_path = context.shared_data.get("patch_path")
+                if patch_file_path:
+                    file_path = Path(patch_file_path)
+                    if not file_path.is_file():
+                        raise WorkflowArtifactIntegrityError(
+                            f"Missing repair patch artifact on disk for "
+                            f"'{run.workflow_id}': {file_path}"
+                        )
+                    if artifacts.repair_id in file_path.name:
+                        actual_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
+                        if actual_hash.lower() != repair_hash.lower():
+                            raise WorkflowArtifactIntegrityError(
+                                f"Repair patch hash mismatch on disk: expected "
+                                f"{repair_hash}, found {actual_hash}"
+                            )
 
         elif stage_type == StageType.CODE_REVIEW:
             if not artifacts.review_id:
@@ -160,9 +237,31 @@ class WorkflowRecoveryManager:
             workflow_state_machine=workflow_state_machine,
             stage_state_machine=stage_state_machine,
             event_bus=self.event_bus,
+            store=self.store,
         )
         self.workflow_sm = workflow_state_machine
         self.stage_sm = stage_state_machine
+
+    def _get_artifact_vault(self) -> Any | None:
+        """Resolve configured SqliteArtifactVault from registered stage adapters."""
+        registered = {s.stage_type for s in self.stage_registry.list_stages()}
+        for stage_type in (
+            StageType.HUMAN_APPROVAL,
+            StageType.CONTROLLED_RELEASE,
+            StageType.CODE_GENERATION,
+            StageType.AUTOMATIC_REPAIR,
+        ):
+            if stage_type not in registered:
+                continue
+            _, adapter = self.stage_registry.get(stage_type)
+            vault = getattr(adapter, "artifact_vault", None)
+            if vault is not None:
+                return vault
+            service = getattr(adapter, "service", None)
+            vault = getattr(service, "artifact_vault", None)
+            if vault is not None:
+                return vault
+        return None
 
     async def _emit(
         self,
@@ -309,7 +408,11 @@ class WorkflowRecoveryManager:
                 )
 
             # 1. Verify artifact integrity before resuming
-            verify_artifact_integrity(run, context)
+            verify_artifact_integrity(
+                run,
+                context,
+                artifact_vault=self._get_artifact_vault(),
+            )
 
             # 2. Transition to RUNNING if PAUSED or WAITING_FOR_APPROVAL
             if run.status in (
@@ -355,7 +458,11 @@ class WorkflowRecoveryManager:
                 return run
 
             # 1. Verify artifact integrity
-            verify_artifact_integrity(run, context)
+            verify_artifact_integrity(
+                run,
+                context,
+                artifact_vault=self._get_artifact_vault(),
+            )
 
             # 2. Reset interrupted in-flight stage back to PENDING for clean re-run
             for stage in run.stages.values():
@@ -371,3 +478,246 @@ class WorkflowRecoveryManager:
                 updated_run.status.value,
             )
             return updated_run
+
+    async def reconcile_interrupted_workflows(
+        self,
+        actor: str = "startup_reconciliation",
+    ) -> list[dict[str, Any]]:
+        """Detect and safely reconcile interrupted workflows on startup.
+
+        - Never blindly re-executes stages or unsafe release/execution steps.
+        - Respects active unexpired multi-worker locks.
+        - Finalizes ``CANCELLING`` -> ``CANCELLED``.
+        - Fails workflows interrupted inside ``CONTROLLED_RELEASE`` or with
+          corrupted artifacts so manual reconciliation is required.
+        - Pauses remaining interrupted ``QUEUED`` / ``RUNNING`` / ``RETRYING``
+          workflows cleanly for explicit operator inspection or resume.
+        """
+        reconciled: list[dict[str, Any]] = []
+        interrupted_statuses = (
+            WorkflowStatus.RUNNING,
+            WorkflowStatus.QUEUED,
+            WorkflowStatus.RETRYING,
+            WorkflowStatus.CANCELLING,
+        )
+        seen_ids: set[str] = set()
+        candidates: list[WorkflowRun] = []
+        for st in interrupted_statuses:
+            batch = await self.store.list(limit=1000, offset=0, status=st)
+            for wf in batch:
+                if wf.workflow_id not in seen_ids:
+                    seen_ids.add(wf.workflow_id)
+                    candidates.append(wf)
+
+        vault = self._get_artifact_vault()
+
+        for candidate in candidates:
+            wf_id = candidate.workflow_id
+            if await self.store.has_active_lock(wf_id):
+                continue
+
+            await self.store.clear_stale_lock(wf_id)
+            async with self.store.lock(wf_id):
+                item = await self.store.get(wf_id)
+                if item is None:
+                    continue
+                run, context = item
+                if run.status not in interrupted_statuses:
+                    continue
+
+                prev_status = run.status.value
+
+                if run.status == WorkflowStatus.CANCELLING:
+                    for stage in run.stages.values():
+                        if stage.status in (
+                            StageStatus.PENDING,
+                            StageStatus.RUNNING,
+                            StageStatus.WAITING,
+                        ):
+                            self.stage_sm.transition(stage, StageStatus.CANCELLED)
+                    reason = (
+                        run.cancellation_reason
+                        or "Finalized cancellation during startup reconciliation"
+                    )
+                    self.workflow_sm.transition(
+                        run, WorkflowStatus.CANCELLED, reason=reason, actor=actor
+                    )
+                    await self.store.save(run, context)
+                    await self._emit(
+                        WorkflowEventType.WORKFLOW_CANCELLED,
+                        wf_id,
+                        actor=actor,
+                        payload={"reason": reason, "reconciled": True},
+                    )
+                    reconciled.append(
+                        {
+                            "workflow_id": wf_id,
+                            "previous_status": prev_status,
+                            "new_status": run.status.value,
+                            "action": "finalized_cancellation",
+                        }
+                    )
+                    continue
+
+                if run.status == WorkflowStatus.QUEUED:
+                    reason = (
+                        "Interrupted while queued prior to process restart; "
+                        "paused safely awaiting explicit resume"
+                    )
+                    self.workflow_sm.transition(
+                        run, WorkflowStatus.PAUSED, reason=reason, actor=actor
+                    )
+                    await self.store.save(run, context)
+                    await self._emit(
+                        WorkflowEventType.WORKFLOW_PAUSED,
+                        wf_id,
+                        actor=actor,
+                        payload={"reason": reason, "reconciled": True},
+                    )
+                    reconciled.append(
+                        {
+                            "workflow_id": wf_id,
+                            "previous_status": prev_status,
+                            "new_status": run.status.value,
+                            "action": "paused_queued_run",
+                        }
+                    )
+                    continue
+
+                # RUNNING or RETRYING
+                running_unsafe = [
+                    stage
+                    for stage in run.stages.values()
+                    if stage.status == StageStatus.RUNNING
+                    and stage.stage_type in _UNSAFE_STARTUP_STAGES
+                ]
+                integrity_error: str | None = None
+                try:
+                    verify_artifact_integrity(run, context, artifact_vault=vault)
+                except WorkflowArtifactIntegrityError as exc:
+                    integrity_error = str(exc)
+
+                if running_unsafe or (
+                    run.current_stage in _UNSAFE_STARTUP_STAGES
+                    and any(
+                        s.status == StageStatus.RUNNING
+                        and s.stage_type == run.current_stage
+                        for s in run.stages.values()
+                    )
+                ):
+                    failed_stage = (
+                        running_unsafe[0].stage_type
+                        if running_unsafe
+                        else run.current_stage
+                    )
+                    err_reason = (
+                        f"Process restarted during unsafe stage "
+                        f"'{failed_stage.value if failed_stage else 'unknown'}'; "
+                        "manual reconciliation required before release."
+                    )
+                    for st_obj in run.stages.values():
+                        if st_obj.status == StageStatus.RUNNING:
+                            self.stage_sm.transition(
+                                st_obj, StageStatus.FAILED, error=err_reason
+                            )
+                    if run.status == WorkflowStatus.RETRYING:
+                        self.workflow_sm.transition(
+                            run,
+                            WorkflowStatus.RUNNING,
+                            reason="Reconciling retrying workflow after restart",
+                            actor=actor,
+                        )
+                    run.failed_stage = failed_stage
+                    self.workflow_sm.transition(
+                        run, WorkflowStatus.FAILED, reason=err_reason, actor=actor
+                    )
+                    await self.store.save(run, context)
+                    await self._emit(
+                        WorkflowEventType.WORKFLOW_FAILED,
+                        wf_id,
+                        stage_type=failed_stage,
+                        actor=actor,
+                        error=err_reason,
+                        payload={"reconciled": True},
+                    )
+                    reconciled.append(
+                        {
+                            "workflow_id": wf_id,
+                            "previous_status": prev_status,
+                            "new_status": run.status.value,
+                            "action": "failed_unsafe_interrupted_stage",
+                        }
+                    )
+                    continue
+
+                if integrity_error is not None:
+                    for st_obj in run.stages.values():
+                        if st_obj.status == StageStatus.RUNNING:
+                            self.stage_sm.transition(
+                                st_obj, StageStatus.FAILED, error=integrity_error
+                            )
+                    if run.status == WorkflowStatus.RETRYING:
+                        self.workflow_sm.transition(
+                            run,
+                            WorkflowStatus.RUNNING,
+                            reason="Reconciling retrying workflow after restart",
+                            actor=actor,
+                        )
+                    run.failed_stage = run.current_stage
+                    self.workflow_sm.transition(
+                        run, WorkflowStatus.FAILED, reason=integrity_error, actor=actor
+                    )
+                    await self.store.save(run, context)
+                    await self._emit(
+                        WorkflowEventType.WORKFLOW_FAILED,
+                        wf_id,
+                        stage_type=run.current_stage,
+                        actor=actor,
+                        error=integrity_error,
+                        payload={"reconciled": True},
+                    )
+                    reconciled.append(
+                        {
+                            "workflow_id": wf_id,
+                            "previous_status": prev_status,
+                            "new_status": run.status.value,
+                            "action": "failed_integrity_mismatch",
+                        }
+                    )
+                    continue
+
+                # Safe interruption: reset active stage back to PENDING and pause
+                for st_obj in run.stages.values():
+                    if st_obj.status == StageStatus.RUNNING:
+                        st_obj.status = StageStatus.PENDING
+                if run.status == WorkflowStatus.RETRYING:
+                    self.workflow_sm.transition(
+                        run,
+                        WorkflowStatus.RUNNING,
+                        reason="Reconciling retrying workflow after restart",
+                        actor=actor,
+                    )
+                pause_reason = (
+                    "Interrupted by process restart; paused cleanly for explicit "
+                    "inspection or resume"
+                )
+                self.workflow_sm.transition(
+                    run, WorkflowStatus.PAUSED, reason=pause_reason, actor=actor
+                )
+                await self.store.save(run, context)
+                await self._emit(
+                    WorkflowEventType.WORKFLOW_PAUSED,
+                    wf_id,
+                    actor=actor,
+                    payload={"reason": pause_reason, "reconciled": True},
+                )
+                reconciled.append(
+                    {
+                        "workflow_id": wf_id,
+                        "previous_status": prev_status,
+                        "new_status": run.status.value,
+                        "action": "paused_interrupted_run",
+                    }
+                )
+
+        return reconciled

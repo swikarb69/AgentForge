@@ -129,27 +129,40 @@ class ApprovalRequestService:
         self.persist_request(request)
         return request
 
-    def persist_request(self, request: ApprovalRequest) -> None:
-        """Persist updated approval request state in memory and SQLite store."""
+    def persist_request(
+        self,
+        request: ApprovalRequest,
+        *,
+        expected_updated_at: str | None = None,
+    ) -> None:
+        """Persist updated approval request state in SQLite store and mirror cache."""
         if not request.verify_binding_seal():
             raise ArtifactMismatchError(
                 f"Cannot persist '{request.approval_id}': binding seal invalid."
             )
-        self._requests[request.approval_id] = request
         if self.governance_store is not None:
-            self.governance_store.save_request(request)
+            self.governance_store.save_request(
+                request,
+                expected_updated_at=expected_updated_at,
+            )
+        self._requests[request.approval_id] = request
 
     def get_request(self, approval_id: str) -> ApprovalRequest:
-        """Fetch request by ID, verifying binding integrity and expiration."""
-        request = self._requests.get(approval_id)
-        if request is None and self.governance_store is not None:
+        """Fetch request by ID, reading authoritatively from SQLite when enabled."""
+        if self.governance_store is not None:
             request = self.governance_store.get_request(approval_id)
-            if request is not None:
-                self._requests[approval_id] = request
-        if not request:
-            raise ApprovalNotFoundError(
-                f"Approval request '{approval_id}' was not found."
-            )
+            if request is None:
+                self._requests.pop(approval_id, None)
+                raise ApprovalNotFoundError(
+                    f"Approval request '{approval_id}' was not found."
+                )
+            self._requests[approval_id] = request
+        else:
+            request = self._requests.get(approval_id)
+            if not request:
+                raise ApprovalNotFoundError(
+                    f"Approval request '{approval_id}' was not found."
+                )
 
         if not request.verify_binding_seal():
             raise ArtifactMismatchError(
@@ -157,8 +170,9 @@ class ApprovalRequestService:
             )
 
         # Check and apply expiration if deadline has passed
+        prev_updated_at = request.updated_at
         if self.expiration_manager.check_and_expire(request):
-            self.persist_request(request)
+            self.persist_request(request, expected_updated_at=prev_updated_at)
         return request
 
     def list_requests(
@@ -171,14 +185,15 @@ class ApprovalRequestService:
         if self.governance_store is not None:
             source_requests = self.governance_store.list_requests()
             for persisted in source_requests:
-                self._requests.setdefault(persisted.approval_id, persisted)
+                self._requests[persisted.approval_id] = persisted
         else:
             source_requests = list(self._requests.values())
 
         results: list[ApprovalRequest] = []
         for req in source_requests:
+            prev_updated_at = req.updated_at
             if self.expiration_manager.check_and_expire(req):
-                self.persist_request(req)
+                self.persist_request(req, expected_updated_at=prev_updated_at)
             if repository_id and req.repository_id != repository_id:
                 continue
             if status and req.status != status:

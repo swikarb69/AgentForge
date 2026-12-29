@@ -96,10 +96,14 @@ class ApprovalDecisionService:
         )
 
         prev_state = request.status.value
+        prev_updated_at = request.updated_at
 
         # 4. Apply via deterministic state machine
         updated_request = self.state_machine.apply_decision(request, decision)
-        self.request_service.persist_request(updated_request)
+        self.request_service.persist_request(
+            updated_request,
+            expected_updated_at=prev_updated_at,
+        )
 
         # 5. Record tamper-evident audit event
         self.audit_store.append_event(
@@ -155,10 +159,14 @@ class ApprovalDecisionService:
         )
 
         prev_state = request.status.value
+        prev_updated_at = request.updated_at
         updated_request = self.state_machine.apply_decision(
             request, revocation_decision
         )
-        self.request_service.persist_request(updated_request)
+        self.request_service.persist_request(
+            updated_request,
+            expected_updated_at=prev_updated_at,
+        )
 
         # Audit event
         self.audit_store.append_event(
@@ -192,6 +200,7 @@ class ApprovalDecisionService:
         """
         request = self.request_service.get_request(approval_id)
         prev_state = request.status.value
+        prev_updated_at = request.updated_at
 
         try:
             self.state_machine.validate_material_integrity(
@@ -202,7 +211,10 @@ class ApprovalDecisionService:
             )
             return request, False
         except ArtifactMismatchError as err:
-            self.request_service.persist_request(request)
+            self.request_service.persist_request(
+                request,
+                expected_updated_at=prev_updated_at,
+            )
             # Audit invalidation event
             effective_reason = (
                 reason or f"Material change detected during integrity check: {err}"

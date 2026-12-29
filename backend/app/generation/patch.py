@@ -223,8 +223,27 @@ class PatchBuilder:
         generation_id: str,
         patch_content: str,
     ) -> Path:
-        """Save patch content to the reviewable artifact directory."""
+        """Atomically save patch content to the reviewable artifact directory."""
+        import os
+        import tempfile
+
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
         artifact_path = self.artifact_dir / f"{generation_id}.patch"
-        artifact_path.write_text(patch_content, encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{generation_id}.",
+            suffix=".patch.tmp",
+            dir=str(self.artifact_dir),
+        )
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(patch_content.encode("utf-8"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            if os.name == "posix":
+                os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, artifact_path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
         return artifact_path

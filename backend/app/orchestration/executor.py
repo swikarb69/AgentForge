@@ -1,9 +1,11 @@
 """Central workflow execution engine coordinating sequential stage execution."""
 
+from __future__ import annotations
+
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 
@@ -39,6 +41,9 @@ from backend.app.orchestration.transitions import (
     WorkflowStateMachine,
 )
 
+if TYPE_CHECKING:
+    from backend.app.orchestration.storage import WorkflowStore
+
 logger = logging.getLogger(__name__)
 
 
@@ -61,11 +66,19 @@ class WorkflowExecutor:
         workflow_state_machine: type[WorkflowStateMachine] = WorkflowStateMachine,
         stage_state_machine: type[StageStateMachine] = StageStateMachine,
         event_bus: WorkflowEventBus | None = None,
+        store: WorkflowStore | None = None,
     ) -> None:
         self.stage_registry = stage_registry or create_default_stage_registry()
         self.workflow_sm = workflow_state_machine
         self.stage_sm = stage_state_machine
         self.event_bus = event_bus
+        self.store = store
+
+    async def _checkpoint(self, run: WorkflowRun, context: WorkflowContext) -> None:
+        """Persist durable workflow and context state between transitions."""
+        if self.store is None:
+            return
+        await self.store.save(run, context)
 
     async def _emit(
         self,
@@ -105,6 +118,7 @@ class WorkflowExecutor:
             self.workflow_sm.transition(
                 run, WorkflowStatus.QUEUED, reason="Workflow queued for execution"
             )
+            await self._checkpoint(run, context)
 
         if run.status.value in (
             WorkflowStatus.QUEUED.value,
@@ -114,6 +128,7 @@ class WorkflowExecutor:
             self.workflow_sm.transition(
                 run, WorkflowStatus.RUNNING, reason="Starting workflow execution"
             )
+            await self._checkpoint(run, context)
             await self._emit(
                 WorkflowEventType.WORKFLOW_STARTED,
                 run.workflow_id,
@@ -139,6 +154,7 @@ class WorkflowExecutor:
                         WorkflowStatus.CANCELLED,
                         reason=run.cancellation_reason or "Cancelled by user",
                     )
+                    await self._checkpoint(run, context)
                 await self._emit(
                     WorkflowEventType.WORKFLOW_CANCELLED,
                     run.workflow_id,
@@ -158,6 +174,7 @@ class WorkflowExecutor:
                     self.workflow_sm.transition(
                         run, WorkflowStatus.FAILED, reason=timeout_msg
                     )
+                    await self._checkpoint(run, context)
                     await self._emit(
                         WorkflowEventType.WORKFLOW_FAILED,
                         run.workflow_id,
@@ -210,6 +227,7 @@ class WorkflowExecutor:
                 stage.metadata["skip_reason"] = (
                     output.skip_reason or "Skipped conditionally"
                 )
+                await self._checkpoint(run, context)
                 logger.info(
                     "Stage '%s' skipped for workflow '%s': %s",
                     stage_type.value,
@@ -230,6 +248,7 @@ class WorkflowExecutor:
                     self.stage_sm.transition(stage, StageStatus.COMPLETED)
                 stage.output_artifact_ids = output.produced_artifact_ids
                 run.add_completed_stage(stage_type)
+                await self._checkpoint(run, context)
                 logger.info(
                     "Stage '%s' completed successfully for workflow '%s'",
                     stage_type.value,
@@ -252,6 +271,7 @@ class WorkflowExecutor:
                     WorkflowStatus.WAITING_FOR_APPROVAL,
                     reason="Awaiting explicit human signoff and authorization",
                 )
+                await self._checkpoint(run, context)
                 logger.info(
                     "Workflow '%s' paused at stage '%s' awaiting human signoff",
                     run.workflow_id,
@@ -273,6 +293,7 @@ class WorkflowExecutor:
                 run.failed_stage = stage_type
                 err = output.error or f"Stage '{stage_type.value}' failed execution"
                 self.workflow_sm.transition(run, WorkflowStatus.FAILED, reason=err)
+                await self._checkpoint(run, context)
                 logger.error(
                     "Workflow '%s' failed at stage '%s': %s",
                     run.workflow_id,
@@ -302,6 +323,7 @@ class WorkflowExecutor:
                 WorkflowStatus.COMPLETED,
                 reason="All pipeline stages concluded successfully",
             )
+            await self._checkpoint(run, context)
             logger.info("Workflow '%s' completed end-to-end", run.workflow_id)
             await self._emit(
                 WorkflowEventType.WORKFLOW_COMPLETED,
@@ -343,7 +365,8 @@ class WorkflowExecutor:
 
         while attempt < max_attempts:
             attempt += 1
-            stage.attempt_count = attempt
+            stage.attempt_count = max(stage.attempt_count, attempt)
+            await self._checkpoint(run, context)
 
             try:
                 with anyio.fail_after(float(timeout_sec)):
@@ -371,6 +394,7 @@ class WorkflowExecutor:
                                 WorkflowStatus.RETRYING,
                                 reason=f"Retrying stage {stage.stage_type.value}",
                             )
+                        await self._checkpoint(run, context)
                         await self._emit(
                             WorkflowEventType.STAGE_RETRY,
                             run.workflow_id,
@@ -388,6 +412,7 @@ class WorkflowExecutor:
                                 WorkflowStatus.RUNNING,
                                 reason="Resuming after retry backoff",
                             )
+                        await self._checkpoint(run, context)
                         continue
 
                 return output

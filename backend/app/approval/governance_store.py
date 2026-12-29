@@ -22,7 +22,11 @@ from backend.app.approval.artifact_vault import (
     SqliteArtifactVault,
     resolve_vault_db_path,
 )
-from backend.app.approval.exceptions import ApprovalError, ReleaseConflictError
+from backend.app.approval.exceptions import (
+    ApprovalError,
+    ApprovalPolicyViolationError,
+    ReleaseConflictError,
+)
 from backend.app.approval.models import ApprovalRequest
 from backend.app.approval.release_models import ReleaseExecutionRecord
 
@@ -314,7 +318,12 @@ class SqliteGovernanceStore:
     # Approval request persistence
     # ------------------------------------------------------------------
 
-    def save_request(self, request: ApprovalRequest) -> None:
+    def save_request(
+        self,
+        request: ApprovalRequest,
+        *,
+        expected_updated_at: str | None = None,
+    ) -> None:
         """Persist or update an approval request atomically."""
         binding_seal = (
             request.binding_seal or request.artifact_binding.compute_binding_seal()
@@ -329,7 +338,7 @@ class SqliteGovernanceStore:
                 try:
                     existing = conn.execute(
                         """
-                        SELECT patch_hash, artifact_id, binding_seal
+                        SELECT patch_hash, artifact_id, binding_seal, updated_at
                         FROM approval_requests
                         WHERE approval_id = ?
                         """,
@@ -345,6 +354,16 @@ class SqliteGovernanceStore:
                             raise ApprovalError(
                                 f"Post-creation mutation of artifact binding detected "
                                 f"for approval '{request.approval_id}'."
+                            )
+                        if (
+                            expected_updated_at is not None
+                            and str(existing["updated_at"]) != expected_updated_at
+                        ):
+                            raise ApprovalPolicyViolationError(
+                                f"Concurrent update conflict for approval "
+                                f"'{request.approval_id}': expected updated_at "
+                                f"'{expected_updated_at}', found "
+                                f"'{existing['updated_at']}'."
                             )
 
                     conn.execute(

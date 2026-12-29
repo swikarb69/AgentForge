@@ -3,6 +3,8 @@
 import hashlib
 import inspect
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -160,18 +162,62 @@ def _persist_stage_artifact(
     return stored.artifact_id, stored.artifact_version, stored.evidence_digest
 
 
-def _resolve_active_patch(context: WorkflowContext) -> str:
-    """Resolve current active patch content across memory and storage fallbacks.
+def _write_patch_atomically(target_path: Path, patch_content: str) -> Path:
+    """Atomically persist patch bytes without modifying existing file until complete."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target_path.stem}.",
+        suffix=".tmp",
+        dir=str(target_path.parent),
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(patch_content.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name == "posix":
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, target_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return target_path
+
+
+def _resolve_active_patch(
+    context: WorkflowContext,
+    *,
+    artifact_vault: SqliteArtifactVault | None = None,
+) -> str:
+    """Resolve current active patch content across memory, vault, and storage.
 
     Prioritizes:
     1. context.shared_data["active_patch"]
-    2. Repaired patch from repair artifact file or repair_result in shared_data
-    3. Generated patch from generation artifact file or generation_result in shared_data
+    2. Durable SqliteArtifactVault when active_artifact_id is present
+    3. Repaired patch from repair artifact file or repair_result in shared_data
+    4. Generated patch from generation artifact file or generation_result in shared_data
     """
     # 1. Ephemeral shared data
     active = context.shared_data.get("active_patch")
     if active and isinstance(active, str) and active.strip():
         return str(active)
+
+    # 2. Durable server-side vault
+    if artifact_vault is not None and context.artifacts.active_artifact_id:
+        try:
+            stored = artifact_vault.get_artifact(
+                repository_id=context.repository_id,
+                artifact_id=context.artifacts.active_artifact_id,
+            )
+            if stored.patch_content and stored.patch_content.strip():
+                return str(stored.patch_content)
+        except Exception as exc:
+            logger.warning(
+                "Could not resolve active vault artifact %s: %s",
+                context.artifacts.active_artifact_id,
+                exc,
+            )
 
     # 2. Repair artifacts / result
     repair_id = context.artifacts.repair_id
@@ -478,6 +524,10 @@ class CodeGenerationAdapter(WorkflowStageAdapter):
             stage_input.context.artifacts.generation_patch_hash = digest
             stage_input.context.shared_data["generation_result"] = gen_result
             stage_input.context.shared_data["active_patch"] = gen_result.patch_content
+            if gen_result.patch_file_path:
+                stage_input.context.shared_data["patch_path"] = str(
+                    gen_result.patch_file_path
+                )
 
             if self.artifact_vault is not None and gen_result.patch_content.strip():
                 art_id, art_ver, ev_digest = _persist_stage_artifact(
@@ -639,7 +689,11 @@ class AutomaticRepairAdapter(WorkflowStageAdapter):
                 ),
             )
 
-            repair_res = await self.service.start_repair(repair_req, plan=plan)
+            repair_res = await self.service.start_repair(
+                repair_req,
+                plan=plan,
+                initial_report=report,
+            )
             stage_input.context.artifacts.repair_id = repair_res.repair_id
             stage_input.context.shared_data["repair_result"] = repair_res
 
@@ -676,10 +730,9 @@ class AutomaticRepairAdapter(WorkflowStageAdapter):
                     stage_input.context.artifacts.active_evidence_digest = ev_digest
                 try:
                     rep_dir = Path("agentforge-artifacts/repair")
-                    rep_dir.mkdir(parents=True, exist_ok=True)
-                    (rep_dir / f"{repair_res.repair_id}.patch").write_text(
-                        repair_res.final_patch, encoding="utf-8"
-                    )
+                    rep_path = rep_dir / f"{repair_res.repair_id}.patch"
+                    _write_patch_atomically(rep_path, repair_res.final_patch)
+                    stage_input.context.shared_data["patch_path"] = str(rep_path)
                 except Exception as exc:
                     logger.warning("Failed saving repair patch artifact: %s", exc)
 
@@ -821,7 +874,10 @@ class HumanApprovalAdapter(WorkflowStageAdapter):
 
             if not approval_id:
                 # Ensure active validated patch is stored in the trusted vault
-                active_patch = _resolve_active_patch(stage_input.context)
+                active_patch = _resolve_active_patch(
+                    stage_input.context,
+                    artifact_vault=getattr(self.service, "artifact_vault", None),
+                )
                 is_repaired = bool(
                     stage_input.context.artifacts.repair_patch_hash
                     and active_patch
@@ -977,7 +1033,10 @@ class ControlledReleaseAdapter(WorkflowStageAdapter):
                 )
 
             # 1. Evaluate release readiness
-            active_patch = _resolve_active_patch(stage_input.context)
+            active_patch = _resolve_active_patch(
+                stage_input.context,
+                artifact_vault=getattr(self.service, "artifact_vault", None),
+            )
             repo_path_to_check = (
                 stage_input.repository_path
                 if stage_input.repository_path

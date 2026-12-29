@@ -1,13 +1,19 @@
 """Central unified orchestration service facade coordinating workflows."""
 
+from __future__ import annotations
+
 import logging
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from backend.app.orchestration.context import WorkflowContext
 from backend.app.orchestration.event_bus import WorkflowEventBus
 from backend.app.orchestration.events import WorkflowEvent, WorkflowEventType
-from backend.app.orchestration.exceptions import IdempotencyConflictError
+from backend.app.orchestration.exceptions import (
+    ConcurrencyConflictError,
+    IdempotencyConflictError,
+)
 from backend.app.orchestration.executor import WorkflowExecutor
 from backend.app.orchestration.models import (
     WorkflowRequest,
@@ -24,6 +30,9 @@ from backend.app.orchestration.storage import (
     create_workflow_store,
 )
 
+if TYPE_CHECKING:
+    from backend.app.approval.service import ApprovalService
+
 logger = logging.getLogger(__name__)
 
 
@@ -37,13 +46,17 @@ class OrchestrationService:
         event_bus: WorkflowEventBus | None = None,
         executor: WorkflowExecutor | None = None,
         recovery_manager: WorkflowRecoveryManager | None = None,
+        approval_service: ApprovalService | None = None,
     ) -> None:
         self.store = store if store is not None else create_workflow_store()
-        self.stage_registry = stage_registry or create_default_stage_registry()
+        self.stage_registry = stage_registry or create_default_stage_registry(
+            approval_service=approval_service
+        )
         self.event_bus = event_bus or WorkflowEventBus()
         self.executor = executor or WorkflowExecutor(
             stage_registry=self.stage_registry,
             event_bus=self.event_bus,
+            store=self.store,
         )
         self.recovery = recovery_manager or WorkflowRecoveryManager(
             store=self.store,
@@ -68,6 +81,18 @@ class OrchestrationService:
                     request.idempotency_key,
                 )
                 return existing
+
+        existing_by_id = await self.store.get_run(request.workflow_id)
+        if existing_by_id is not None and existing_by_id.status in (
+            WorkflowStatus.RUNNING,
+            WorkflowStatus.QUEUED,
+            WorkflowStatus.RETRYING,
+            WorkflowStatus.CANCELLING,
+        ):
+            raise ConcurrencyConflictError(
+                f"Workflow '{request.workflow_id}' already exists in active "
+                f"state '{existing_by_id.status.value}'"
+            )
 
         config = request.configuration
         limits = request.execution_limits
@@ -170,6 +195,12 @@ class OrchestrationService:
             offset=offset,
         )
 
+    async def reconcile_interrupted_workflows(
+        self, actor: str = "startup_reconciliation"
+    ) -> list[dict[str, Any]]:
+        """Reconcile interrupted non-terminal workflows safely at startup."""
+        return await self.recovery.reconcile_interrupted_workflows(actor=actor)
+
 
 _global_service: OrchestrationService | None = None
 
@@ -178,5 +209,7 @@ def get_orchestration_service() -> OrchestrationService:
     """Return the global OrchestrationService singleton instance."""
     global _global_service
     if _global_service is None:
-        _global_service = OrchestrationService()
+        from backend.app.api.routes.approval import approval_service
+
+        _global_service = OrchestrationService(approval_service=approval_service)
     return _global_service

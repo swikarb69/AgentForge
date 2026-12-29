@@ -394,29 +394,71 @@ def test_check13_blocks_metadata_spoofing_and_stale_evidence() -> None:
 
 
 @pytest.mark.anyio
-async def test_post_approval_binding_mutation_is_detected_and_blocked() -> None:
-    """Mutating bound patch_hash after human approval fails seal & blocks release."""
+async def test_post_approval_binding_mutation_is_detected_and_blocked(
+    tmp_path: Path,
+) -> None:
+    """Mutating bound patch_hash fails seal & blocks release under RAM/SQLite."""
+    from backend.app.approval.request_service import ApprovalRequestService
+
     svc = ApprovalService()
     req, _, actors = _create_vaulted_approved_request(svc)
 
     evil_patch = _sample_diff(content="print('backdoor')")
     req.artifact_binding.patch_hash = compute_patch_sha256(evil_patch)
 
-    # Direct readiness engine rejects mutated binding_seal
+    # 1. Direct readiness engine rejects mutated binding_seal
     engine_report = svc.readiness_engine.evaluate(request=req, patch_content=evil_patch)
     assert engine_report.is_release_ready is False
     assert "artifact_hash_match" in engine_report.failed_checks
 
-    # Service readiness and release reject mutated binding immediately
-    with pytest.raises(ArtifactMismatchError, match="binding integrity seal"):
-        svc.evaluate_readiness(req.approval_id, patch_content=evil_patch)
-
-    with pytest.raises((ArtifactMismatchError, ApprovalError)):
+    # 2. Authoritative SQLite store ignores RAM mutation and blocks evil patch
+    service_report = svc.evaluate_readiness(req.approval_id, patch_content=evil_patch)
+    assert service_report.is_release_ready is False
+    with pytest.raises((ArtifactMismatchError, ApprovalError, ReleaseNotReadyError)):
         await svc.execute_release(
             actor=actors["operator"],
             approval_id=req.approval_id,
             patch_content=evil_patch,
         )
+
+    # 3. Direct in-memory-only service (governance_store=None) rejects mutated seal
+    mem_reqs = ApprovalRequestService(governance_store=None)
+    mem_req = mem_reqs.create_request(
+        actor=actors["requester"],
+        repository_id="org/repo",
+        release_candidate_id="rc-mem",
+        artifact_binding=ArtifactBinding(
+            patch_hash=compute_patch_sha256(_sample_diff()),
+            target_branch="main",
+        ),
+    )
+    mem_req.artifact_binding.patch_hash = compute_patch_sha256(evil_patch)
+    with pytest.raises(ArtifactMismatchError, match="binding integrity seal"):
+        mem_reqs.get_request(mem_req.approval_id)
+
+    # 4. Direct SQLite tampering of stored request_json fails seal verification
+    db_file = tmp_path / "tampered_gov.db"
+    tampered_svc = ApprovalService(
+        artifact_vault=SqliteArtifactVault(db_path=tmp_path / "tampered_vault.db"),
+        governance_store=SqliteGovernanceStore(db_path=db_file),
+    )
+    db_req, _, _ = _create_vaulted_approved_request(tampered_svc)
+    tampered_payload = db_req.model_copy(
+        update={
+            "artifact_binding": ArtifactBinding(
+                patch_hash=compute_patch_sha256(evil_patch),
+                target_branch="main",
+            )
+        }
+    ).model_dump_json()
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            "UPDATE approval_requests SET request_json = ? WHERE approval_id = ?",
+            (tampered_payload, db_req.approval_id),
+        )
+        conn.commit()
+    with pytest.raises(ApprovalError, match="binding integrity verification"):
+        tampered_svc.evaluate_readiness(db_req.approval_id, patch_content=evil_patch)
 
 
 def test_artifact_vault_immutability_corruption_isolation_and_restart(

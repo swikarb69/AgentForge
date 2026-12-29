@@ -27,6 +27,38 @@ from backend.app.orchestration.states import WorkflowStatus
 logger = logging.getLogger(__name__)
 
 
+def _get_backend_lock(locks_by_backend: dict[str, anyio.Lock]) -> anyio.Lock:
+    """Return an anyio.Lock bound to the active async event loop backend."""
+    probe = anyio.Lock()
+    backend_key = type(probe).__module__
+    existing = locks_by_backend.get(backend_key)
+    if existing is None:
+        locks_by_backend[backend_key] = probe
+        return probe
+    return existing
+
+
+def _get_workflow_lock(
+    locks_by_key: dict[tuple[str, str], anyio.Lock], workflow_id: str
+) -> anyio.Lock:
+    """Return a per-workflow anyio.Lock bound to the active backend."""
+    probe = anyio.Lock()
+    key = (type(probe).__module__, workflow_id)
+    existing = locks_by_key.get(key)
+    if existing is None:
+        locks_by_key[key] = probe
+        return probe
+    return existing
+
+
+def _pop_workflow_locks(
+    locks_by_key: dict[tuple[str, str], anyio.Lock], workflow_id: str
+) -> None:
+    """Remove any backend lock entries associated with a deleted workflow."""
+    for key in [k for k in locks_by_key if k[1] == workflow_id]:
+        locks_by_key.pop(key, None)
+
+
 class WorkflowStore(ABC):
     """Abstract persistence interface for workflow runs and runtime contexts."""
 
@@ -84,6 +116,16 @@ class WorkflowStore(ABC):
         """Acquire an exclusive lock for modifying a workflow run."""
         yield
 
+    async def has_active_lock(self, workflow_id: str) -> bool:
+        """Return True when an unexpired exclusive lock is currently held."""
+        _ = workflow_id
+        return False
+
+    async def clear_stale_lock(self, workflow_id: str) -> None:
+        """Remove an expired or orphaned lock record if present."""
+        _ = workflow_id
+        return None
+
 
 class InMemoryWorkflowStore(WorkflowStore):
     """Thread-safe and AnyIO-compatible in-memory store for workflow persistence."""
@@ -92,8 +134,12 @@ class InMemoryWorkflowStore(WorkflowStore):
         self._runs: dict[str, WorkflowRun] = {}
         self._contexts: dict[str, WorkflowContext] = {}
         self._idempotency_index: dict[str, str] = {}
-        self._locks: dict[str, anyio.Lock] = {}
-        self._master_lock = anyio.Lock()
+        self._locks: dict[tuple[str, str], anyio.Lock] = {}
+        self._master_locks: dict[str, anyio.Lock] = {}
+
+    @property
+    def _master_lock(self) -> anyio.Lock:
+        return _get_backend_lock(self._master_locks)
 
     async def save(
         self,
@@ -206,7 +252,7 @@ class InMemoryWorkflowStore(WorkflowStore):
         async with self._master_lock:
             run = self._runs.pop(workflow_id, None)
             self._contexts.pop(workflow_id, None)
-            self._locks.pop(workflow_id, None)
+            _pop_workflow_locks(self._locks, workflow_id)
             if run and run.idempotency_key:
                 self._idempotency_index.pop(run.idempotency_key, None)
             return run is not None
@@ -217,9 +263,7 @@ class InMemoryWorkflowStore(WorkflowStore):
     ) -> AsyncIterator[None]:
         """Acquire an exclusive lock for modifying a workflow run."""
         async with self._master_lock:
-            if workflow_id not in self._locks:
-                self._locks[workflow_id] = anyio.Lock()
-            wlock = self._locks[workflow_id]
+            wlock = _get_workflow_lock(self._locks, workflow_id)
 
         try:
             with anyio.fail_after(timeout_seconds):
@@ -244,8 +288,8 @@ class SqliteWorkflowStore(WorkflowStore):
         db_path: str | Path | None = None,
         database_url: str | None = None,
     ) -> None:
-        self._master_lock = anyio.Lock()
-        self._locks: dict[str, anyio.Lock] = {}
+        self._master_locks: dict[str, anyio.Lock] = {}
+        self._locks: dict[tuple[str, str], anyio.Lock] = {}
 
         if db_path is not None:
             self.db_path = str(db_path)
@@ -274,6 +318,10 @@ class SqliteWorkflowStore(WorkflowStore):
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._init_db()
+
+    @property
+    def _master_lock(self) -> anyio.Lock:
+        return _get_backend_lock(self._master_locks)
 
     def _init_db(self) -> None:
         """Create database tables and indices if not present."""
@@ -335,6 +383,12 @@ class SqliteWorkflowStore(WorkflowStore):
         with self._thread_lock:
             self._conn.close()
 
+    def _begin_immediate(self) -> None:
+        """Enter an immediate SQLite write transaction cleanly."""
+        if self._conn.in_transaction:
+            self._conn.commit()
+        self._conn.execute("BEGIN IMMEDIATE")
+
     def _save_sync(
         self,
         run: WorkflowRun,
@@ -342,108 +396,116 @@ class SqliteWorkflowStore(WorkflowStore):
         expected_version: int | None = None,
     ) -> None:
         with self._thread_lock:
-            cur = self._conn.cursor()
-            cur.execute(
-                "SELECT version, status, idempotency_key FROM workflows "
-                "WHERE workflow_id = ?",
-                (run.workflow_id,),
-            )
-            existing_row = cur.fetchone()
-
-            if existing_row is not None:
-                existing_version = existing_row["version"]
-                if (
-                    expected_version is not None
-                    and existing_version != expected_version
-                ):
-                    raise ConcurrencyConflictError(
-                        f"Concurrency conflict for workflow '{run.workflow_id}': "
-                        f"expected version {expected_version}, but found "
-                        f"{existing_version}"
-                    )
-                if run.version < existing_version:
-                    raise ConcurrencyConflictError(
-                        f"Stale update rejected for workflow '{run.workflow_id}': "
-                        f"current version {existing_version}, payload version "
-                        f"{run.version}"
-                    )
-                run.version = existing_version + 1
-            else:
-                if expected_version is not None and expected_version > 1:
-                    raise ConcurrencyConflictError(
-                        f"Expected version {expected_version} for non-existent "
-                        f"workflow '{run.workflow_id}'"
-                    )
-
-            if run.idempotency_key:
+            self._begin_immediate()
+            try:
+                cur = self._conn.cursor()
                 cur.execute(
-                    "SELECT workflow_id FROM idempotency_keys "
-                    "WHERE idempotency_key = ?",
-                    (run.idempotency_key,),
+                    "SELECT version, status, idempotency_key FROM workflows "
+                    "WHERE workflow_id = ?",
+                    (run.workflow_id,),
                 )
-                idemp_row = cur.fetchone()
-                if (
-                    idemp_row is not None
-                    and idemp_row["workflow_id"] != run.workflow_id
-                ):
-                    raise IdempotencyConflictError(
-                        f"Idempotency key '{run.idempotency_key}' is already "
-                        f"associated with workflow '{idemp_row['workflow_id']}'"
+                existing_row = cur.fetchone()
+
+                if existing_row is not None:
+                    existing_version = existing_row["version"]
+                    if (
+                        expected_version is not None
+                        and existing_version != expected_version
+                    ):
+                        raise ConcurrencyConflictError(
+                            f"Concurrency conflict for workflow '{run.workflow_id}': "
+                            f"expected version {expected_version}, but found "
+                            f"{existing_version}"
+                        )
+                    if run.version < existing_version:
+                        raise ConcurrencyConflictError(
+                            f"Stale update rejected for workflow '{run.workflow_id}': "
+                            f"current version {existing_version}, payload version "
+                            f"{run.version}"
+                        )
+                    run.version = existing_version + 1
+                else:
+                    if expected_version is not None and expected_version > 1:
+                        raise ConcurrencyConflictError(
+                            f"Expected version {expected_version} for non-existent "
+                            f"workflow '{run.workflow_id}'"
+                        )
+
+                if run.idempotency_key:
+                    cur.execute(
+                        "SELECT workflow_id FROM idempotency_keys "
+                        "WHERE idempotency_key = ?",
+                        (run.idempotency_key,),
                     )
+                    idemp_row = cur.fetchone()
+                    if (
+                        idemp_row is not None
+                        and idemp_row["workflow_id"] != run.workflow_id
+                    ):
+                        raise IdempotencyConflictError(
+                            f"Idempotency key '{run.idempotency_key}' is already "
+                            f"associated with workflow '{idemp_row['workflow_id']}'"
+                        )
+                    cur.execute(
+                        "INSERT OR REPLACE INTO idempotency_keys "
+                        "(idempotency_key, workflow_id, created_at) VALUES (?, ?, ?)",
+                        (
+                            run.idempotency_key,
+                            run.workflow_id,
+                            run.created_at.isoformat(),
+                        ),
+                    )
+
+                run_json = run.model_dump_json()
+                context_json = context.model_dump_json()
+                now_iso = datetime.now(UTC).isoformat()
+                created_iso = run.created_at.isoformat()
+
+                run_status_str = (
+                    run.status.value
+                    if hasattr(run.status, "value")
+                    else str(run.status)
+                )
                 cur.execute(
-                    "INSERT OR REPLACE INTO idempotency_keys "
-                    "(idempotency_key, workflow_id, created_at) VALUES (?, ?, ?)",
+                    "INSERT OR REPLACE INTO workflows (workflow_id, version, status, "
+                    "idempotency_key, run_json, context_json, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (
+                        run.workflow_id,
+                        run.version,
+                        run_status_str,
                         run.idempotency_key,
-                        run.workflow_id,
-                        run.created_at.isoformat(),
-                    ),
-                )
-
-            run_json = run.model_dump_json()
-            context_json = context.model_dump_json()
-            now_iso = datetime.now(UTC).isoformat()
-            created_iso = run.created_at.isoformat()
-
-            run_status_str = (
-                run.status.value if hasattr(run.status, "value") else str(run.status)
-            )
-            cur.execute(
-                "INSERT OR REPLACE INTO workflows (workflow_id, version, status, "
-                "idempotency_key, run_json, context_json, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    run.workflow_id,
-                    run.version,
-                    run_status_str,
-                    run.idempotency_key,
-                    run_json,
-                    context_json,
-                    created_iso,
-                    now_iso,
-                ),
-            )
-
-            for stype, stage_obj in run.stages.items():
-                stype_str = stype.value if hasattr(stype, "value") else str(stype)
-                stage_status_str = (
-                    stage_obj.status.value
-                    if hasattr(stage_obj.status, "value")
-                    else str(stage_obj.status)
-                )
-                cur.execute(
-                    "INSERT OR REPLACE INTO stages (workflow_id, stage_type, status, "
-                    "stage_json, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (
-                        run.workflow_id,
-                        stype_str,
-                        stage_status_str,
-                        stage_obj.model_dump_json(),
+                        run_json,
+                        context_json,
+                        created_iso,
                         now_iso,
                     ),
                 )
 
-            self._conn.commit()
+                for stype, stage_obj in run.stages.items():
+                    stype_str = stype.value if hasattr(stype, "value") else str(stype)
+                    stage_status_str = (
+                        stage_obj.status.value
+                        if hasattr(stage_obj.status, "value")
+                        else str(stage_obj.status)
+                    )
+                    cur.execute(
+                        "INSERT OR REPLACE INTO stages "
+                        "(workflow_id, stage_type, status, "
+                        "stage_json, created_at) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            run.workflow_id,
+                            stype_str,
+                            stage_status_str,
+                            stage_obj.model_dump_json(),
+                            now_iso,
+                        ),
+                    )
+
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
     async def save(
         self,
@@ -566,15 +628,27 @@ class SqliteWorkflowStore(WorkflowStore):
 
     def _delete_sync(self, workflow_id: str) -> bool:
         with self._thread_lock:
-            cur = self._conn.cursor()
-            cur.execute("DELETE FROM workflows WHERE workflow_id = ?", (workflow_id,))
-            deleted = cur.rowcount > 0
-            cur.execute(
-                "DELETE FROM idempotency_keys WHERE workflow_id = ?", (workflow_id,)
-            )
-            cur.execute("DELETE FROM stages WHERE workflow_id = ?", (workflow_id,))
-            self._conn.commit()
-            return deleted
+            self._begin_immediate()
+            try:
+                cur = self._conn.cursor()
+                cur.execute(
+                    "DELETE FROM workflows WHERE workflow_id = ?", (workflow_id,)
+                )
+                deleted = cur.rowcount > 0
+                cur.execute(
+                    "DELETE FROM idempotency_keys WHERE workflow_id = ?",
+                    (workflow_id,),
+                )
+                cur.execute("DELETE FROM stages WHERE workflow_id = ?", (workflow_id,))
+                cur.execute(
+                    "DELETE FROM workflow_locks WHERE workflow_id = ?",
+                    (workflow_id,),
+                )
+                self._conn.commit()
+                return deleted
+            except Exception:
+                self._conn.rollback()
+                raise
 
     async def delete(self, workflow_id: str) -> bool:
         async with self._master_lock:
@@ -584,36 +658,83 @@ class SqliteWorkflowStore(WorkflowStore):
         self, workflow_id: str, owner: str, timeout_seconds: float
     ) -> bool:
         with self._thread_lock:
-            cur = self._conn.cursor()
-            now = time.time()
-            cur.execute(
-                "SELECT owner, expires_at FROM workflow_locks WHERE workflow_id = ?",
-                (workflow_id,),
-            )
-            row = cur.fetchone()
-            if row is not None:
-                if row["owner"] == owner:
-                    return True
-                if row["expires_at"] > now:
-                    return False
+            self._begin_immediate()
+            try:
+                cur = self._conn.cursor()
+                now = time.time()
+                cur.execute(
+                    "SELECT owner, expires_at FROM workflow_locks "
+                    "WHERE workflow_id = ?",
+                    (workflow_id,),
+                )
+                row = cur.fetchone()
+                if row is not None:
+                    if row["owner"] == owner:
+                        self._conn.commit()
+                        return True
+                    if row["expires_at"] > now:
+                        self._conn.commit()
+                        return False
 
-            expires = now + timeout_seconds
-            cur.execute(
-                "INSERT OR REPLACE INTO workflow_locks (workflow_id, owner, "
-                "acquired_at, expires_at) VALUES (?, ?, ?, ?)",
-                (workflow_id, owner, now, expires),
-            )
-            self._conn.commit()
-            return True
+                expires = now + timeout_seconds
+                cur.execute(
+                    "INSERT OR REPLACE INTO workflow_locks (workflow_id, owner, "
+                    "acquired_at, expires_at) VALUES (?, ?, ?, ?)",
+                    (workflow_id, owner, now, expires),
+                )
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def _release_db_lock(self, workflow_id: str, owner: str) -> None:
         with self._thread_lock:
+            self._begin_immediate()
+            try:
+                cur = self._conn.cursor()
+                cur.execute(
+                    "DELETE FROM workflow_locks WHERE workflow_id = ? AND owner = ?",
+                    (workflow_id, owner),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def _has_active_lock_sync(self, workflow_id: str) -> bool:
+        with self._thread_lock:
             cur = self._conn.cursor()
             cur.execute(
-                "DELETE FROM workflow_locks WHERE workflow_id = ? AND owner = ?",
-                (workflow_id, owner),
+                "SELECT expires_at FROM workflow_locks WHERE workflow_id = ?",
+                (workflow_id,),
             )
-            self._conn.commit()
+            row = cur.fetchone()
+            return row is not None and float(row["expires_at"]) > time.time()
+
+    async def has_active_lock(self, workflow_id: str) -> bool:
+        async with self._master_lock:
+            return await anyio.to_thread.run_sync(
+                self._has_active_lock_sync, workflow_id
+            )
+
+    def _clear_stale_lock_sync(self, workflow_id: str) -> None:
+        with self._thread_lock:
+            self._begin_immediate()
+            try:
+                cur = self._conn.cursor()
+                cur.execute(
+                    "DELETE FROM workflow_locks WHERE workflow_id = ?",
+                    (workflow_id,),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    async def clear_stale_lock(self, workflow_id: str) -> None:
+        async with self._master_lock:
+            await anyio.to_thread.run_sync(self._clear_stale_lock_sync, workflow_id)
 
     @asynccontextmanager
     async def lock(
@@ -621,9 +742,7 @@ class SqliteWorkflowStore(WorkflowStore):
     ) -> AsyncIterator[None]:
         """Acquire distributed/cross-instance exclusive lock on workflow."""
         async with self._master_lock:
-            if workflow_id not in self._locks:
-                self._locks[workflow_id] = anyio.Lock()
-            in_proc_lock = self._locks[workflow_id]
+            in_proc_lock = _get_workflow_lock(self._locks, workflow_id)
 
         owner = str(uuid.uuid4())
         deadline = time.time() + timeout_seconds
@@ -667,8 +786,12 @@ class FileWorkflowStore(WorkflowStore):
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.idemp_dir = self.base_dir / "idempotency"
         self.idemp_dir.mkdir(parents=True, exist_ok=True)
-        self._master_lock = anyio.Lock()
-        self._locks: dict[str, anyio.Lock] = {}
+        self._master_locks: dict[str, anyio.Lock] = {}
+        self._locks: dict[tuple[str, str], anyio.Lock] = {}
+
+    @property
+    def _master_lock(self) -> anyio.Lock:
+        return _get_backend_lock(self._master_locks)
 
     def _get_workflow_file(self, workflow_id: str) -> Path:
         return self.base_dir / f"{workflow_id}.json"
@@ -877,9 +1000,7 @@ class FileWorkflowStore(WorkflowStore):
         self, workflow_id: str, timeout_seconds: float = 5.0
     ) -> AsyncIterator[None]:
         async with self._master_lock:
-            if workflow_id not in self._locks:
-                self._locks[workflow_id] = anyio.Lock()
-            wlock = self._locks[workflow_id]
+            wlock = _get_workflow_lock(self._locks, workflow_id)
 
         try:
             with anyio.fail_after(timeout_seconds):

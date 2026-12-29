@@ -42,6 +42,8 @@ from backend.app.core.telemetry import (
     record_auth_failure,
     record_authz_denial,
 )
+from backend.app.orchestration.service import get_orchestration_service
+from backend.app.orchestration.storage import InMemoryWorkflowStore
 
 logger = logging.getLogger(__name__)
 
@@ -376,6 +378,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             logger.critical(msg)
             raise RuntimeError(msg)
         logger.warning(msg)
+
+    orch_provider = app.dependency_overrides.get(
+        get_orchestration_service, get_orchestration_service
+    )
+    orch_service = orch_provider()
+    if not isinstance(orch_service.store, InMemoryWorkflowStore):
+        reconciled = await orch_service.reconcile_interrupted_workflows()
+        if reconciled:
+            logger.warning(
+                "Startup reconciliation processed %d interrupted workflow(s): %s",
+                len(reconciled),
+                reconciled,
+            )
 
     logger.info(
         "AgentForge %s starting up in %s environment.",

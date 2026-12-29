@@ -281,6 +281,7 @@ class ApprovalStateMachine:
         # 6. Append decision
         request.decisions.append(decision)
         now_iso = datetime.now(UTC).isoformat()
+        request.updated_at = now_iso
         request.audit_events.append(
             ApprovalAuditEvent(
                 event_id=f"evt_{uuid4().hex[:12]}",

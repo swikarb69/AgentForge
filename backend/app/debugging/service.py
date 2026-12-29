@@ -9,6 +9,7 @@ from backend.app.debugging.models import (
     RepairResult,
 )
 from backend.app.debugging.repair_controller import BoundedRepairController
+from backend.app.execution.models import VerificationReport
 from backend.app.execution.service import ExecutionService
 from backend.app.generation.service import GenerationService
 from backend.app.planning.models import ImplementationPlan
@@ -94,6 +95,7 @@ class DebuggingService:
         request: RepairRequest,
         plan: ImplementationPlan | None = None,
         *,
+        initial_report: VerificationReport | None = None,
         owner_actor_id: str | None = None,
         governance_store: Any | None = None,
     ) -> RepairResult:
@@ -102,8 +104,10 @@ class DebuggingService:
         if not repo_path.exists() or not repo_path.is_dir():
             raise ValueError(f"Repository directory does not exist: {repo_path}")
 
-        initial_report = self.execution_service.get_report(request.execution_id)
-        if not initial_report:
+        resolved_report = initial_report or self.execution_service.get_report(
+            request.execution_id
+        )
+        if not resolved_report:
             raise ValueError(
                 f"Execution report '{request.execution_id}' not found in "
                 "execution service."
@@ -111,7 +115,7 @@ class DebuggingService:
 
         result = await self.controller.run_repair(
             request=request,
-            initial_report=initial_report,
+            initial_report=resolved_report,
             plan=plan,
         )
 
