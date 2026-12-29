@@ -102,3 +102,15 @@ docker compose -f docker-compose.yml -f docker-compose.frontend.yml up -d
 ```
 
 Terminate HTTPS/TLS upstream in front of Nginx and enable HSTS (`Strict-Transport-Security`) when exposing publicly. Never use `docker compose down -v` in production or against live volumes.
+
+---
+
+## 5. Hardened Production Stack (`docker-compose.prod.yml`)
+
+For production deployments with OIDC SSO, TLS termination, internal-only backend/frontend networking, read-only root filesystems, dropped Linux capabilities, and pinned `docker-socket-proxy` digest:
+
+```bash
+docker compose -f docker-compose.prod.yml up -d
+```
+
+See [phase-5-production-hardening.md](phase-5-production-hardening.md) for prerequisite TLS certificate provisioning, Keycloak production realm rendering (`scripts/render_keycloak_realm.py`), `*_FILE` runtime secret injection, backup/restore procedures (`scripts/db_backup.py`, `scripts/db_restore.py`), observability, and rollback steps.
