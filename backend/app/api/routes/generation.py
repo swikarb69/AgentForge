@@ -11,6 +11,7 @@ from backend.app.api.dependencies import (
     resolve_optional_route_actor,
 )
 from backend.app.approval.identity import RepositoryPermission
+from backend.app.core.telemetry import record_generation_outcome
 from backend.app.generation.models import (
     CreateGenerationRequest,
     GenerationResult,
@@ -39,11 +40,19 @@ async def create_generation(
         RepositoryPermission.WRITE,
         action_label="create_generation",
     )
-    return await generation_service.generate_code(
-        payload,
-        owner_actor_id=actor.actor_id if actor is not None else None,
-        governance_store=get_ownership_store(),
-    )
+    try:
+        result = await generation_service.generate_code(
+            payload,
+            owner_actor_id=actor.actor_id if actor is not None else None,
+            governance_store=get_ownership_store(),
+        )
+        record_generation_outcome(
+            success=bool(result.validation and result.validation.valid)
+        )
+        return result
+    except Exception:
+        record_generation_outcome(success=False)
+        raise
 
 
 @router.get(

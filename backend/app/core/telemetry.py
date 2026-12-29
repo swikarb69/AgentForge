@@ -3,6 +3,7 @@
 import contextvars
 import os
 import platform
+import threading
 import time
 import uuid
 from datetime import UTC, datetime
@@ -18,6 +19,47 @@ correlation_id_ctx: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 
 APP_START_TIME: float = time.time()
+
+_COUNTER_LOCK = threading.Lock()
+_OPERATIONAL_COUNTERS: dict[str, int] = {
+    "auth_failures": 0,
+    "authz_denials": 0,
+    "generation_successes": 0,
+    "generation_failures": 0,
+    "broker_failures": 0,
+}
+
+
+def record_auth_failure() -> None:
+    """Increment atomic counter for failed authentication attempts."""
+    with _COUNTER_LOCK:
+        _OPERATIONAL_COUNTERS["auth_failures"] += 1
+
+
+def record_authz_denial() -> None:
+    """Increment atomic counter for denied authorization checks."""
+    with _COUNTER_LOCK:
+        _OPERATIONAL_COUNTERS["authz_denials"] += 1
+
+
+def record_generation_outcome(*, success: bool) -> None:
+    """Increment atomic counter for code generation success or failure."""
+    key = "generation_successes" if success else "generation_failures"
+    with _COUNTER_LOCK:
+        _OPERATIONAL_COUNTERS[key] += 1
+
+
+def record_broker_failure() -> None:
+    """Increment atomic counter for sandbox execution broker failures."""
+    with _COUNTER_LOCK:
+        _OPERATIONAL_COUNTERS["broker_failures"] += 1
+
+
+def reset_operational_counters() -> None:
+    """Reset in-memory operational counters (intended for unit tests)."""
+    with _COUNTER_LOCK:
+        for key in _OPERATIONAL_COUNTERS:
+            _OPERATIONAL_COUNTERS[key] = 0
 
 
 def get_correlation_id() -> str | None:
@@ -90,18 +132,32 @@ class SystemMetrics(BaseModel):
     platform: str = Field(description="Operating system platform")
 
 
+class OperationalMetrics(BaseModel):
+    """Non-sensitive security and operational event counters."""
+
+    auth_failures: int = Field(default=0)
+    authz_denials: int = Field(default=0)
+    generation_successes: int = Field(default=0)
+    generation_failures: int = Field(default=0)
+    broker_failures: int = Field(default=0)
+
+
 class MetricsResponse(BaseModel):
     """System operational metrics response."""
 
     timestamp: str = Field(description="ISO 8601 timestamp of metrics snapshot")
     workflows: WorkflowMetrics = Field(description="Workflow execution statistics")
     system: SystemMetrics = Field(description="Host and runtime process metrics")
+    operations: OperationalMetrics = Field(
+        default_factory=OperationalMetrics,
+        description="Security and provider outcome counters",
+    )
 
 
 async def check_readiness() -> tuple[bool, dict[str, ComponentCheck]]:
-    """Check readiness across storage, sandbox, and configuration."""
+    """Check readiness across storage, sandbox/broker, OIDC, and configuration."""
     from backend.app.core.config import settings
-    from backend.app.execution.docker_runner import CLIDockerClient
+    from backend.app.execution.docker_runner import BrokerDockerClient, CLIDockerClient
     from backend.app.orchestration.storage import create_workflow_store
 
     checks: dict[str, ComponentCheck] = {}
@@ -124,25 +180,36 @@ async def check_readiness() -> tuple[bool, dict[str, ComponentCheck]]:
             details={"backend": settings.STORAGE_BACKEND, "error": str(err)},
         )
 
-    # 2. Check Docker sandbox reachability
+    # 2. Check execution broker (preferred) or local Docker sandbox reachability
     try:
-        docker_client = CLIDockerClient()
-        docker_ok = docker_client.is_available()
+        if settings.EXECUTION_BROKER_URL:
+            broker_client = BrokerDockerClient(broker_url=settings.EXECUTION_BROKER_URL)
+            docker_ok = broker_client.is_available()
+            sandbox_mode = "broker"
+            ok_msg = "Execution broker is reachable and healthy."
+            fail_msg = "Execution broker unreachable or unhealthy."
+        else:
+            docker_client = CLIDockerClient()
+            docker_ok = docker_client.is_available()
+            sandbox_mode = "cli"
+            ok_msg = "Docker sandbox is available."
+            fail_msg = "Docker daemon unreachable or not installed."
+
         checks["docker_sandbox"] = ComponentCheck(
             status="ok" if docker_ok else "unavailable",
-            message=(
-                "Docker sandbox is available."
-                if docker_ok
-                else "Docker daemon unreachable or not installed."
-            ),
+            message=ok_msg if docker_ok else fail_msg,
             details={
                 "available": docker_ok,
+                "mode": sandbox_mode,
                 "fallback_allowed": settings.HOST_EXECUTION_FALLBACK_ALLOWED,
             },
         )
+        if not docker_ok:
+            record_broker_failure()
         if settings.is_production and not docker_ok:
             overall_ready = False
     except Exception as err:
+        record_broker_failure()
         checks["docker_sandbox"] = ComponentCheck(
             status="unavailable",
             message=f"Docker check error: {err}",
@@ -166,6 +233,21 @@ async def check_readiness() -> tuple[bool, dict[str, ComponentCheck]]:
             message="Configuration safety rules verified.",
             details={"environment": settings.ENVIRONMENT},
         )
+
+    # 4. Check OIDC configuration readiness when enabled
+    if settings.OIDC_ENABLED:
+        oidc_ok = settings.is_oidc_configured
+        checks["oidc"] = ComponentCheck(
+            status="ok" if oidc_ok else "error",
+            message=(
+                "OIDC provider configuration loaded."
+                if oidc_ok
+                else "OIDC enabled without required issuer/audience configuration."
+            ),
+            details={"provider": settings.OIDC_PROVIDER_NAME},
+        )
+        if not oidc_ok:
+            overall_ready = False
 
     return overall_ready, checks
 
@@ -211,8 +293,12 @@ async def collect_metrics() -> MetricsResponse:
         platform=platform.platform(),
     )
 
+    with _COUNTER_LOCK:
+        ops_snapshot = OperationalMetrics(**_OPERATIONAL_COUNTERS)
+
     return MetricsResponse(
         timestamp=datetime.now(UTC).isoformat(),
         workflows=wf_metrics,
         system=sys_metrics,
+        operations=ops_snapshot,
     )

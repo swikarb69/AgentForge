@@ -1,10 +1,24 @@
 """Application configuration management using Pydantic Settings."""
 
-from typing import Any
+from pathlib import Path
+from typing import Any, Self
 from urllib.parse import urlparse
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _read_secret_file(file_path: str, *, field_name: str) -> SecretStr:
+    """Load a secret value from a mounted secret file without logging contents."""
+    candidate = Path(file_path.strip())
+    if not candidate.exists() or not candidate.is_file():
+        raise ValueError(
+            f"{field_name} points to missing or non-file path: {candidate}"
+        )
+    raw = candidate.read_text(encoding="utf-8").strip()
+    if not raw:
+        raise ValueError(f"{field_name} file must not be empty: {candidate}")
+    return SecretStr(raw)
 
 
 def _validate_public_url(
@@ -56,14 +70,20 @@ class Settings(BaseSettings):
     APP_VERSION: str = "0.11.0"
     ENVIRONMENT: str = "development"
     LOG_LEVEL: str = "INFO"
+    LOG_FORMAT: str = "text"
     API_V1_STR: str = "/api/v1"
+    MAX_REQUEST_BODY_BYTES: int = 2_097_152
+    PUBLIC_METRICS_ENABLED: bool = False
     SECRET_KEY: SecretStr | None = None
+    SECRET_KEY_FILE: str | None = None
 
     # AI Provider Configuration
     AI_PROVIDER: str = "mock"
     OPENAI_API_KEY: SecretStr | None = None
+    OPENAI_API_KEY_FILE: str | None = None
     OPENAI_MODEL: str = "gpt-4o"
     GEMINI_API_KEY: SecretStr | None = None
+    GEMINI_API_KEY_FILE: str | None = None
     GEMINI_MODEL: str = "gemini-2.5-flash"
     AI_TIMEOUT_SECONDS: int = 60
     AI_MAX_RETRIES: int = 3
@@ -71,6 +91,7 @@ class Settings(BaseSettings):
 
     # GitHub Integration Configuration
     GITHUB_TOKEN: SecretStr | None = None
+    GITHUB_TOKEN_FILE: str | None = None
     GITHUB_API_URL: str = "https://api.github.com"
     GITHUB_OWNER: str = "swikarb69"
     GITHUB_REPO: str = "AgentForge"
@@ -104,6 +125,7 @@ class Settings(BaseSettings):
     DOCKER_PER_EXECUTION_VOLUMES: bool = True
     EXECUTION_BROKER_URL: str | None = None
     EXECUTION_BROKER_AUTH_TOKEN: SecretStr | None = None
+    EXECUTION_BROKER_AUTH_TOKEN_FILE: str | None = None
     EXECUTION_BROKER_WORKSPACE_ROOT: str | None = None
     SANDBOX_ALLOWED_IMAGES: list[str] = [
         "agentforge-sandbox:latest",
@@ -165,6 +187,7 @@ class Settings(BaseSettings):
     CORS_ORIGINS: list[str] = ["*"]
     API_KEY_AUTH_ENABLED: bool = False
     API_KEY: SecretStr | None = None
+    API_KEY_FILE: str | None = None
 
     # OpenID Connect (Keycloak) Production Identity & BFF Configuration
     OIDC_ENABLED: bool = False
@@ -175,6 +198,7 @@ class Settings(BaseSettings):
     OIDC_AUDIENCE: str = "agentforge-api"
     OIDC_WEB_CLIENT_ID: str = "agentforge-web"
     OIDC_WEB_CLIENT_SECRET: SecretStr | None = None
+    OIDC_WEB_CLIENT_SECRET_FILE: str | None = None
     OIDC_API_CLIENT_ID: str = "agentforge-api"
     OIDC_ALLOWED_ALGORITHMS: list[str] = ["RS256", "PS256", "ES256"]
     OIDC_ALLOWED_AZP: list[str] = ["agentforge-web", "agentforge-api"]
@@ -196,6 +220,28 @@ class Settings(BaseSettings):
     BFF_SESSION_TTL_SECONDS: int = 28_800
     BFF_COOKIE_SECURE: bool = True
     BFF_DEFAULT_REDIRECT_PATH: str = "/"
+
+    @model_validator(mode="after")
+    def _load_secret_files(self) -> Self:
+        """Populate unset SecretStr settings from mounted *_FILE paths."""
+        secret_file_pairs = (
+            ("SECRET_KEY", "SECRET_KEY_FILE"),
+            ("API_KEY", "API_KEY_FILE"),
+            ("GEMINI_API_KEY", "GEMINI_API_KEY_FILE"),
+            ("OPENAI_API_KEY", "OPENAI_API_KEY_FILE"),
+            ("GITHUB_TOKEN", "GITHUB_TOKEN_FILE"),
+            ("EXECUTION_BROKER_AUTH_TOKEN", "EXECUTION_BROKER_AUTH_TOKEN_FILE"),
+            ("OIDC_WEB_CLIENT_SECRET", "OIDC_WEB_CLIENT_SECRET_FILE"),
+        )
+        for value_attr, file_attr in secret_file_pairs:
+            file_path = getattr(self, file_attr, None)
+            if not file_path or not str(file_path).strip():
+                continue
+            loaded = _read_secret_file(str(file_path), field_name=file_attr)
+            current = getattr(self, value_attr, None)
+            if current is None or not current.get_secret_value().strip():
+                setattr(self, value_attr, loaded)
+        return self
 
     @property
     def is_production(self) -> bool:
@@ -245,12 +291,14 @@ class Settings(BaseSettings):
 
         # 2. Production requirements
         if self.is_production:
-            if not self.API_KEY_AUTH_ENABLED:
+            if not self.OIDC_ENABLED and not self.API_KEY_AUTH_ENABLED:
                 errors.append(
-                    "API_KEY_AUTH_ENABLED cannot be disabled in production. "
-                    "Authentication is mandatory."
+                    "API_KEY_AUTH_ENABLED cannot be disabled in production "
+                    "unless OIDC_ENABLED=true. Authentication is mandatory."
                 )
-            if not self.API_KEY or not self.API_KEY.get_secret_value().strip():
+            if (not self.OIDC_ENABLED or self.API_KEY_AUTH_ENABLED) and (
+                not self.API_KEY or not self.API_KEY.get_secret_value().strip()
+            ):
                 errors.append(
                     "API_KEY must be provided with a non-empty secret in production."
                 )
@@ -327,6 +375,16 @@ class Settings(BaseSettings):
                 )
             if self.OIDC_HTTP_TIMEOUT_SECONDS <= 0:
                 errors.append("OIDC_HTTP_TIMEOUT_SECONDS must be positive.")
+            if self.is_production and self.BFF_SESSION_ENABLED:
+                if (
+                    not self.OIDC_WEB_CLIENT_SECRET
+                    or not self.OIDC_WEB_CLIENT_SECRET.get_secret_value().strip()
+                ):
+                    errors.append(
+                        "OIDC_WEB_CLIENT_SECRET must be configured with a non-empty "
+                        "secret when OIDC_ENABLED and BFF_SESSION_ENABLED are true "
+                        "in production."
+                    )
             if self.is_production and self.OIDC_ALLOW_INSECURE_HTTP:
                 errors.append(
                     "OIDC_ALLOW_INSECURE_HTTP cannot be enabled in production."

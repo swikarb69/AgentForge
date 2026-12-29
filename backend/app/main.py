@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.app.api.routes import (
     approval,
@@ -27,12 +28,15 @@ from backend.app.api.routes import (
     workflows,
 )
 from backend.app.core.config import settings
+from backend.app.core.logging_config import configure_logging
 from backend.app.core.telemetry import (
     CorrelationIdMiddleware,
     MetricsResponse,
     ReadinessResponse,
     check_readiness,
     collect_metrics,
+    record_auth_failure,
+    record_authz_denial,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,7 +45,6 @@ PUBLIC_EXEMPT_PATHS: set[str] = {
     "/api/v1/health",
     "/api/v1/version",
     "/api/v1/ready",
-    "/api/v1/metrics",
     "/api/v1/auth/login",
     "/api/v1/auth/callback",
     "/api/v1/auth/logout",
@@ -53,8 +56,10 @@ PUBLIC_EXEMPT_PATHS: set[str] = {
 
 
 def _is_public_path(path: str) -> bool:
-    """Return True if path is exempt from API key authentication."""
+    """Return True if path is exempt from API authentication."""
     normalized = path.rstrip("/")
+    if normalized == "/api/v1/metrics":
+        return not settings.is_production or settings.PUBLIC_METRICS_ENABLED
     if normalized in PUBLIC_EXEMPT_PATHS or path in PUBLIC_EXEMPT_PATHS:
         return True
     if path.startswith("/docs") or path.startswith("/redoc"):
@@ -77,6 +82,139 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         )
         response.headers["Content-Security-Policy"] = "default-src 'self'"
         return response
+
+
+class RequestSizeLimitMiddleware:
+    """Enforce bounded HTTP request body sizes for both Content-Length and chunked streams."""  # noqa: E501
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    @staticmethod
+    async def _send_error(send: Send, status_code: int, detail: str) -> None:
+        async def _empty_receive() -> Message:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        resp = JSONResponse(status_code=status_code, content={"detail": detail})
+        await resp({"type": "http", "http_version": "1.1"}, _empty_receive, send)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        max_bytes = settings.MAX_REQUEST_BODY_BYTES
+        headers = scope.get("headers", ())
+        content_lengths = [
+            val.decode("latin-1").strip()
+            for key, val in headers
+            if key.lower() == b"content-length"
+        ]
+        transfer_encodings = [
+            val.decode("latin-1").strip().lower()
+            for key, val in headers
+            if key.lower() == b"transfer-encoding"
+        ]
+
+        declared_len: int | None = None
+        if content_lengths:
+            if len(content_lengths) > 1 and len(set(content_lengths)) > 1:
+                await self._send_error(
+                    send,
+                    status.HTTP_400_BAD_REQUEST,
+                    "Conflicting Content-Length headers.",
+                )
+                return
+            raw_cl = content_lengths[0]
+            if not raw_cl.isascii() or not raw_cl.isdigit():
+                await self._send_error(
+                    send,
+                    status.HTTP_400_BAD_REQUEST,
+                    "Invalid Content-Length header.",
+                )
+                return
+            declared_len = int(raw_cl)
+            if declared_len > max_bytes:
+                await self._send_error(
+                    send,
+                    status.HTTP_413_CONTENT_TOO_LARGE,
+                    "Request payload exceeds configured size limit.",
+                )
+                return
+
+        method = str(scope.get("method", "GET")).upper()
+        has_chunked = any("chunked" in te for te in transfer_encodings)
+        should_precheck_stream = (
+            has_chunked
+            or declared_len is not None
+            or method in ("POST", "PUT", "PATCH", "DELETE")
+        )
+
+        if should_precheck_stream:
+            buffered: list[Message] = []
+            received_bytes = 0
+            while True:
+                msg = await receive()
+                buffered.append(msg)
+                msg_type = msg.get("type")
+                if msg_type == "http.disconnect":
+                    # Transport already closed before request completion; abort cleanly
+                    # without invoking handlers or sending invalid post-disconnect HTTP.
+                    return
+                if msg_type == "http.request":
+                    chunk = msg.get("body", b"")
+                    received_bytes += len(chunk)
+                    if received_bytes > max_bytes:
+                        await self._send_error(
+                            send,
+                            status.HTTP_413_CONTENT_TOO_LARGE,
+                            "Request payload exceeds configured size limit.",
+                        )
+                        return
+                    if not msg.get("more_body", False):
+                        break
+
+            idx = 0
+
+            async def replay_receive() -> Message:
+                nonlocal idx
+                if idx < len(buffered):
+                    ev = buffered[idx]
+                    idx += 1
+                    return ev
+                return await receive()
+
+            await self.app(scope, replay_receive, send)
+            return
+
+        # Even on bodyless GET/HEAD/OPTIONS, wrap receive defensively to block smuggling
+        streamed_bytes = 0
+
+        async def guarded_receive() -> Message:
+            nonlocal streamed_bytes
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                streamed_bytes += len(msg.get("body", b""))
+                if streamed_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail="Request payload exceeds configured size limit.",
+                    )
+            return msg
+
+        response_started = False
+
+        async def guarded_send(message: Message) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, guarded_receive, guarded_send)
+        except HTTPException as exc:
+            if not response_started:
+                await self._send_error(send, exc.status_code, str(exc.detail))
 
 
 def _extract_bearer_token(auth_header: str | None) -> str | None:
@@ -108,8 +246,8 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
         if _is_public_path(request.url.path):
             return await call_next(request)
 
-        api_key_fallback_allowed = (
-            settings.is_production or settings.API_KEY_AUTH_ENABLED
+        api_key_fallback_allowed = settings.API_KEY_AUTH_ENABLED or (
+            settings.is_production and not settings.OIDC_ENABLED
         )
 
         # If Keycloak OIDC is active, allow authenticated OIDC Bearer JWT or
@@ -131,17 +269,19 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
                     request.state.oidc_actor = actor
                 except HTTPException as http_exc:
                     if http_exc.status_code == status.HTTP_403_FORBIDDEN:
+                        record_authz_denial()
                         return JSONResponse(
                             status_code=status.HTTP_403_FORBIDDEN,
                             content={"detail": str(http_exc.detail)},
                         )
+                    record_auth_failure()
                     return JSONResponse(
                         status_code=http_exc.status_code,
                         content={"detail": str(http_exc.detail)},
                     )
                 except Exception:
-                    # Reject invalid OIDC credentials cleanly unless a valid
-                    # gateway X-API-Key was explicitly provided alongside
+                    # Reject invalid OIDC credentials cleanly unless an enabled
+                    # service X-API-Key was explicitly provided alongside
                     api_key_hdr = request.headers.get("x-api-key")
                     configured_key = (
                         settings.API_KEY.get_secret_value()
@@ -154,6 +294,11 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
                         or not configured_key
                         or not hmac.compare_digest(api_key_hdr, configured_key)
                     ):
+                        record_auth_failure()
+                        logger.warning(
+                            "Authentication failed for OIDC/BFF request (path=%s).",
+                            request.url.path,
+                        )
                         return JSONResponse(
                             status_code=401,
                             content={
@@ -167,6 +312,11 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
                     return await call_next(request)
 
         if not api_key_fallback_allowed:
+            record_auth_failure()
+            logger.warning(
+                "Rejected unauthenticated request (API key disabled, path=%s).",
+                request.url.path,
+            )
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Invalid or missing authentication credentials"},
@@ -187,11 +337,17 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
             or not configured_key
             or not hmac.compare_digest(api_key, configured_key)
         ):
+            record_auth_failure()
+            logger.warning(
+                "Rejected invalid or missing API key (path=%s).",
+                request.url.path,
+            )
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Invalid or missing API key"},
             )
 
+        logger.info("Authenticated static API-key request (path=%s).", request.url.path)
         request.state.api_key_authenticated = True
         return await call_next(request)
 
@@ -199,6 +355,7 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Execute startup configuration validation and shutdown lifecycle tasks."""
+    configure_logging(level=settings.LOG_LEVEL, log_format=settings.LOG_FORMAT)
     generation.generation_service.ensure_open()
     debugging.debugging_service.ensure_open()
 
@@ -253,6 +410,7 @@ app = FastAPI(
 
 # Register Middlewares (added in order: inner -> outer)
 app.add_middleware(APIKeyAuthMiddleware)
+app.add_middleware(RequestSizeLimitMiddleware)
 app.add_middleware(CorrelationIdMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(

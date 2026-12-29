@@ -12,6 +12,7 @@ from backend.app.approval.exceptions import (
 )
 from backend.app.approval.identity import RepositoryPermission, UserIdentity
 from backend.app.core.config import settings
+from backend.app.core.telemetry import record_auth_failure, record_authz_denial
 from backend.app.review.models import redact_secrets
 
 
@@ -95,6 +96,7 @@ async def resolve_optional_route_actor(
             require_csrf_on_cookie_write=True,
         )
     except IdentityVerificationError:
+        record_auth_failure()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required or invalid credentials.",
@@ -132,12 +134,14 @@ def enforce_route_repo_permission(
                 action_label=action_label,
             )
     except IdentityVerificationError:
+        record_auth_failure()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required or invalid credentials.",
             headers={"WWW-Authenticate": "Bearer"},
         ) from None
     except RepositoryPermissionError as err:
+        record_authz_denial()
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=redact_secrets(str(err)),
@@ -238,6 +242,7 @@ def enforce_hidden_resource_read(
                 action="read_repository",
                 repository_id=repository_ref,
             )
+        record_authz_denial()
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied or resource not found.",

@@ -22,6 +22,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, status
 from pydantic import BaseModel, Field
 
 from backend.app.core.config import settings
+from backend.app.core.logging_config import configure_logging
 from backend.app.execution.docker_runner import (
     CLIDockerClient,
     DockerClientInterface,
@@ -141,14 +142,25 @@ class ExecutionBrokerResponse(BaseModel):
 
 
 def get_expected_broker_token() -> str | None:
-    """Retrieve configured broker authentication token."""
+    """Retrieve configured broker authentication token (env, setting, or file)."""
     token = getattr(settings, "EXECUTION_BROKER_AUTH_TOKEN", None)
     if token is not None and hasattr(token, "get_secret_value"):
         val = str(token.get_secret_value()).strip()
         if val:
             return val
     raw = os.environ.get("EXECUTION_BROKER_AUTH_TOKEN", "").strip()
-    return raw if raw else None
+    if raw:
+        return raw
+    token_file = getattr(
+        settings, "EXECUTION_BROKER_AUTH_TOKEN_FILE", None
+    ) or os.environ.get("EXECUTION_BROKER_AUTH_TOKEN_FILE", "")
+    if token_file and str(token_file).strip():
+        candidate = Path(str(token_file).strip())
+        if candidate.exists() and candidate.is_file():
+            file_val = candidate.read_text(encoding="utf-8").strip()
+            if file_val:
+                return file_val
+    return None
 
 
 def verify_broker_auth(
@@ -591,6 +603,7 @@ class SandboxExecutionBroker:
 @asynccontextmanager
 async def broker_lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Ensure mandatory authentication secret is configured on broker startup."""
+    configure_logging(level=settings.LOG_LEVEL, log_format=settings.LOG_FORMAT)
     token = get_expected_broker_token()
     if not token or not token.strip():
         msg = (
@@ -599,6 +612,10 @@ async def broker_lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         logger.critical(msg)
         raise RuntimeError(msg)
+    logger.info(
+        "AgentForge execution broker starting (log_format=%s).",
+        settings.LOG_FORMAT,
+    )
     yield
 
 
