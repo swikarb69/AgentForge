@@ -1,5 +1,6 @@
 """Application configuration management using Pydantic Settings."""
 
+import ipaddress
 from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlparse
@@ -64,6 +65,19 @@ class Settings(BaseSettings):
         extra="ignore",
         case_sensitive=True,
     )
+
+    # Rate Limiting Configuration
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_FAIL_CLOSED: bool = True
+    RATE_LIMIT_DB_PATH: str | None = None
+    RATE_LIMIT_WINDOW_SECONDS: int = 60
+    RATE_LIMIT_AUTH_LOGIN_MAX: int = 20
+    RATE_LIMIT_AUTH_SESSION_MAX: int = 60
+    RATE_LIMIT_EXPENSIVE_MAX: int = 20
+    RATE_LIMIT_WRITE_MAX: int = 30
+    RATE_LIMIT_DEFAULT_MAX: int = 120
+    RATE_LIMIT_IP_MAX: int = 240
+    RATE_LIMIT_TRUSTED_PROXIES: list[str] = []
 
     # Application Configuration
     APP_NAME: str = "AgentForge"
@@ -417,6 +431,34 @@ class Settings(BaseSettings):
                         require_https=require_https_urls,
                         allow_path=True,
                     )
+                )
+
+        # 4. Rate limiting configuration & production guardrails
+        if self.is_production and not self.RATE_LIMIT_ENABLED:
+            errors.append("RATE_LIMIT_ENABLED must remain enabled in production.")
+        if self.is_production and not self.RATE_LIMIT_FAIL_CLOSED:
+            errors.append("RATE_LIMIT_FAIL_CLOSED must remain true in production.")
+        for field_name in (
+            "RATE_LIMIT_WINDOW_SECONDS",
+            "RATE_LIMIT_AUTH_LOGIN_MAX",
+            "RATE_LIMIT_AUTH_SESSION_MAX",
+            "RATE_LIMIT_EXPENSIVE_MAX",
+            "RATE_LIMIT_WRITE_MAX",
+            "RATE_LIMIT_DEFAULT_MAX",
+            "RATE_LIMIT_IP_MAX",
+        ):
+            if getattr(self, field_name) <= 0:
+                errors.append(f"{field_name} must be a positive integer.")
+        for cidr in self.RATE_LIMIT_TRUSTED_PROXIES:
+            cleaned_cidr = str(cidr).strip()
+            if not cleaned_cidr:
+                continue
+            try:
+                ipaddress.ip_network(cleaned_cidr, strict=False)
+            except ValueError:
+                errors.append(
+                    "RATE_LIMIT_TRUSTED_PROXIES contains invalid IP/CIDR: "
+                    f"{cleaned_cidr!r}."
                 )
 
         return errors

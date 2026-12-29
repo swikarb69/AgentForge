@@ -29,6 +29,10 @@ from backend.app.api.routes import (
 )
 from backend.app.core.config import settings
 from backend.app.core.logging_config import configure_logging
+from backend.app.core.rate_limit import (
+    ActorRateLimitMiddleware,
+    IngressRateLimitMiddleware,
+)
 from backend.app.core.telemetry import (
     CorrelationIdMiddleware,
     MetricsResponse,
@@ -409,7 +413,9 @@ app = FastAPI(
 )
 
 # Register Middlewares (added in order: inner -> outer)
+app.add_middleware(ActorRateLimitMiddleware)
 app.add_middleware(APIKeyAuthMiddleware)
+app.add_middleware(IngressRateLimitMiddleware)
 app.add_middleware(RequestSizeLimitMiddleware)
 app.add_middleware(CorrelationIdMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)

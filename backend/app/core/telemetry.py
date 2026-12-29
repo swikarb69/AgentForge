@@ -27,6 +27,7 @@ _OPERATIONAL_COUNTERS: dict[str, int] = {
     "generation_successes": 0,
     "generation_failures": 0,
     "broker_failures": 0,
+    "rate_limit_rejections": 0,
 }
 
 
@@ -53,6 +54,12 @@ def record_broker_failure() -> None:
     """Increment atomic counter for sandbox execution broker failures."""
     with _COUNTER_LOCK:
         _OPERATIONAL_COUNTERS["broker_failures"] += 1
+
+
+def record_rate_limit_rejection() -> None:
+    """Increment atomic counter for HTTP rate-limit or limiter fail-closed denials."""
+    with _COUNTER_LOCK:
+        _OPERATIONAL_COUNTERS["rate_limit_rejections"] += 1
 
 
 def reset_operational_counters() -> None:
@@ -140,6 +147,7 @@ class OperationalMetrics(BaseModel):
     generation_successes: int = Field(default=0)
     generation_failures: int = Field(default=0)
     broker_failures: int = Field(default=0)
+    rate_limit_rejections: int = Field(default=0)
 
 
 class MetricsResponse(BaseModel):
