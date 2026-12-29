@@ -55,6 +55,7 @@ _EXPENSIVE_POST_PATHS: frozenset[str] = frozenset(
         "/api/v1/issues/context",
         "/api/v1/repositories/analyze",
         "/api/v1/repositories/search",
+        "/api/v1/workflows",
     }
 )
 
@@ -260,8 +261,7 @@ def classify_actor_policy(method: str, raw_path: str) -> RateLimitPolicy | None:
         )
 
     if upper_method == "POST" and (
-        norm == "/api/v1/workflows"
-        or norm == "/api/v1/approval/requests"
+        norm == "/api/v1/approval/requests"
         or _WORKFLOW_LIFECYCLE_RE.fullmatch(norm) is not None
         or _APPROVAL_ACTION_RE.fullmatch(norm) is not None
     ):
@@ -317,13 +317,28 @@ class SqliteRateLimitStore:
         else:
             path_obj = Path(self._db_target)
             path_obj.parent.mkdir(parents=True, exist_ok=True)
-            conn = self._connect()
-            try:
-                self._init_schema(conn)
-            finally:
-                conn.close()
+            self._init_file_store()
             if os.name == "posix" and path_obj.exists():
                 os.chmod(path_obj, 0o600)
+
+    def _init_file_store(self) -> None:
+        """Enable WAL mode and initialize schema safely under concurrent cold start."""
+        for attempt in range(8):
+            conn = self._connect()
+            try:
+                mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+                if mode_row is None or str(mode_row[0]).lower() != "wal":
+                    conn.execute("PRAGMA journal_mode=WAL")
+                self._init_schema(conn)
+                return
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < 7:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                raise
+            finally:
+                conn.close()
 
     @property
     def db_target(self) -> str:
@@ -343,7 +358,6 @@ class SqliteRateLimitStore:
             isolation_level=None,
         )
         conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA journal_mode=WAL")
         return conn
 
     def _init_schema(self, conn: sqlite3.Connection) -> None:

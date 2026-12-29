@@ -441,6 +441,8 @@ def test_nginx_tls_edge_template_contains_limit_req() -> None:
     assert "limit_req zone=agentforge_auth_edge" in tpl
     assert "limit_req zone=agentforge_api_edge" in tpl
     assert "location ~* ^/api/v1/auth/(login|callback)/?$" in tpl
+    assert "location ~* ^/api(/|$)" in tpl
+    assert "location /api/ {" not in tpl
     assert "$proxy_add_x_forwarded_for" not in tpl
     assert "proxy_set_header X-Forwarded-For $remote_addr;" in tpl
     assert "proxy_set_header X-Real-IP $remote_addr;" in tpl
@@ -449,6 +451,18 @@ def test_nginx_tls_edge_template_contains_limit_req() -> None:
     assert 'proxy_set_header X-Client-IP "";' in tpl
     assert tpl.count("proxy_pass http://agentforge:8000;") == 2
     assert tpl.count("proxy_pass http://frontend:8080;") == 1
+
+    edge_api_re = re.compile(r"^/api(/|$)", re.IGNORECASE)
+    for api_path in (
+        "/api",
+        "/API",
+        "/api/v1/workflows",
+        "/API/v1/repositories/search",
+        "/Api/unknown",
+    ):
+        assert edge_api_re.match(api_path) is not None
+    for spa_path in ("/", "/approvals", "/settings", "/login"):
+        assert edge_api_re.match(spa_path) is None
 
     edge_auth_re = re.compile(r"^/api/v1/auth/(login|callback)/?$", re.IGNORECASE)
     for should_match in (
@@ -518,6 +532,16 @@ def test_private_network_spoof_and_prod_compose_subnet_pin() -> None:
     ):
         assert broad not in proxy_entry
     assert '["172.30.10.250/32"]' in proxy_entry
+    env_joined = "\n".join(str(e) for e in env_list)
+    assert "TLS_PROXY_INTERNAL_IP=${TLS_PROXY_INTERNAL_IP:-172.30.10.250}" in env_joined
+    assert (
+        "AGENTFORGE_INTERNAL_SUBNET=${AGENTFORGE_INTERNAL_SUBNET:-172.30.10.0/24}"
+        in env_joined
+    )
+    assert (
+        "AGENTFORGE_INTERNAL_IP_RANGE=${AGENTFORGE_INTERNAL_IP_RANGE:-172.30.10.0/25}"
+        in env_joined
+    )
 
     # Exact /32 proxy trusts ONLY tls-proxy (172.30.10.250) and ignores internal peers
     prod_trusted = parse_trusted_proxy_networks(["172.30.10.250/32"])
@@ -694,6 +718,7 @@ def test_expensive_repository_and_issue_context_routes_enforced() -> None:
         "/api/v1/reviews",
         "/api/v1/issues/analyze",
         "/api/v1/repositories/analyze",
+        "/api/v1/workflows",
         "/api/v1/repositories/%73earch",
         "/api/v1/issues/%63ontext/",
         "http://testserver//api/v1//repositories/search/",
@@ -734,6 +759,17 @@ def test_expensive_repository_and_issue_context_routes_enforced() -> None:
             reset_rate_limit_store()
             assert client.get("/api/v1/repositories/search").status_code == 405
             assert client.put("/api/v1/generation/create", json={}).status_code == 405
+
+            # Governance state transitions remain under governance_write
+            for gov_post in (
+                "/api/v1/workflows/wf-1/pause",
+                "/api/v1/workflows/wf-1/resume",
+                "/api/v1/workflows/wf-1/cancel",
+                "/api/v1/approval/requests",
+                "/api/v1/approval/requests/apr-1/release",
+            ):
+                gov_pol = classify_actor_policy("POST", gov_post)
+                assert gov_pol is not None and gov_pol.name == "governance_write"
     finally:
         reset_rate_limit_store()
         _restore_settings(saved)
@@ -863,3 +899,262 @@ def test_multiprocess_sqlite_cold_init_and_concurrency() -> None:
             assert proc.returncode == 0, err
             total_allowed += int(out.strip())
         assert total_allowed == 5
+
+
+def test_full_middleware_pipeline_proxy_trust_and_identity(
+    tmp_path: Path,
+) -> None:
+    """Exercise full ASGI middleware pipeline with exact 172.30.10.250/32 trust."""
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+
+    from backend.app.approval.exceptions import IdentityVerificationError
+
+    db_file = tmp_path / "middleware_proxy_audit.db"
+    saved = _override_settings(
+        RATE_LIMIT_ENABLED=True,
+        RATE_LIMIT_FAIL_CLOSED=True,
+        RATE_LIMIT_AUTH_LOGIN_MAX=2,
+        RATE_LIMIT_EXPENSIVE_MAX=2,
+        RATE_LIMIT_IP_MAX=100,
+        RATE_LIMIT_WINDOW_SECONDS=60,
+        RATE_LIMIT_TRUSTED_PROXIES=["172.30.10.250/32"],
+        OIDC_ENABLED=True,
+        API_KEY_AUTH_ENABLED=True,
+        API_KEY=SecretStr("service-key-audit-secret"),
+    )
+
+    try:
+        store = SqliteRateLimitStore(db_path=db_file)
+        sub_app = FastAPI()
+
+        @sub_app.get("/api/v1/auth/login")
+        def _login() -> dict[str, bool]:
+            return {"ok": True}
+
+        @sub_app.post("/api/v1/workflows")
+        def _workflows(request: Request) -> dict[str, str]:
+            actor = getattr(request.state, "oidc_actor", None)
+            if actor is not None:
+                return {"identity": f"oidc:{actor.actor_id}"}
+            if getattr(request.state, "api_key_authenticated", False):
+                return {"identity": "service:api_key"}
+            return {"identity": "anonymous"}
+
+        sub_app.add_middleware(ActorRateLimitMiddleware, store=store)
+        sub_app.add_middleware(APIKeyAuthMiddleware)
+        sub_app.add_middleware(IngressRateLimitMiddleware, store=store)
+
+        async def _send_asgi(
+            method: str,
+            path: str,
+            peer_ip: str,
+            headers: list[tuple[bytes, bytes]],
+        ) -> tuple[int, dict[str, str]]:
+            status_code = 0
+            resp_headers: dict[str, str] = {}
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": method,
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode("ascii"),
+                "query_string": b"",
+                "headers": headers,
+                "client": (peer_ip, 44444),
+                "server": ("agentforge", 8000),
+            }
+
+            async def _receive() -> dict[str, object]:
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def _send(msg: dict[str, object]) -> None:
+                nonlocal status_code
+                if msg["type"] == "http.response.start":
+                    status_code = int(msg["status"])  # type: ignore[arg-type]
+                    for k, v in msg.get("headers", []):  # type: ignore[attr-defined]
+                        resp_headers[k.decode("latin-1").lower()] = v.decode("latin-1")
+
+            await sub_app(scope, _receive, _send)
+            return status_code, resp_headers
+
+        async def _exercise() -> None:
+            # 1-2 & 7: Trusted proxy (172.30.10.250 and ::ffff:172.30.10.250)
+            # resolves client 203.0.113.10 and shares bucket across IPv4/mapped IPv6
+            s1, _ = await _send_asgi(
+                "GET",
+                "/api/v1/auth/login",
+                "172.30.10.250",
+                [(b"x-forwarded-for", b"203.0.113.10")],
+            )
+            s2, _ = await _send_asgi(
+                "GET",
+                "/api/v1/auth/login",
+                "::ffff:172.30.10.250",
+                [(b"x-forwarded-for", b"::ffff:203.0.113.10")],
+            )
+            s3, _ = await _send_asgi(
+                "GET",
+                "/api/v1/auth/login",
+                "172.30.10.250",
+                [(b"x-forwarded-for", b"203.0.113.10")],
+            )
+            assert (s1, s2, s3) == (200, 200, 429)
+
+            # 3: Different forwarded client receives separate bucket
+            s_other, _ = await _send_asgi(
+                "GET",
+                "/api/v1/auth/login",
+                "172.30.10.250",
+                [(b"x-forwarded-for", b"203.0.113.11")],
+            )
+            assert s_other == 200
+
+            # 4-6 & 9: Frontend (.3), Broker (.4), Co-tenant (.99), Direct external
+            # cannot forge XFF/X-Real-IP/Forwarded or impersonate proxy
+            for spoof_peer in (
+                "172.30.10.3",
+                "172.30.10.4",
+                "172.30.10.99",
+                "198.51.100.77",
+            ):
+                p1, _ = await _send_asgi(
+                    "GET",
+                    "/api/v1/auth/login",
+                    spoof_peer,
+                    [
+                        (b"x-forwarded-for", b"198.51.100.1, 172.30.10.250"),
+                        (b"x-real-ip", b"198.51.100.2"),
+                        (b"forwarded", b"for=198.51.100.3"),
+                    ],
+                )
+                p2, _ = await _send_asgi(
+                    "GET",
+                    "/api/v1/auth/login",
+                    spoof_peer,
+                    [(b"x-forwarded-for", b"198.51.100.4")],
+                )
+                p3, _ = await _send_asgi(
+                    "GET",
+                    "/api/v1/auth/login",
+                    spoof_peer,
+                    [(b"x-forwarded-for", b"198.51.100.5")],
+                )
+                assert (p1, p2, p3) == (200, 200, 429), f"Spoof bypass for {spoof_peer}"
+
+            # 8: Invalid/malformed XFF from trusted proxy fails safely to 172.30.10.250
+            m1, _ = await _send_asgi(
+                "GET",
+                "/api/v1/auth/login",
+                "172.30.10.250",
+                [(b"x-forwarded-for", b"not-an-ip")],
+            )
+            m2, _ = await _send_asgi(
+                "GET",
+                "/api/v1/auth/login",
+                "172.30.10.250",
+                [(b"x-forwarded-for", b"203.0.113.55, garbage")],
+            )
+            m3, _ = await _send_asgi(
+                "GET",
+                "/api/v1/auth/login",
+                "172.30.10.250",
+                [(b"x-real-ip", b"invalid-real-ip")],
+            )
+            assert (m1, m2, m3) == (200, 200, 429)
+
+            # 10: API-key fallback stays isolated from OIDC actor; invalid Bearer -> 401
+            with patch(
+                "backend.app.api.routes.auth.resolve_authenticated_actor",
+                new=AsyncMock(side_effect=IdentityVerificationError("invalid jwt")),
+            ):
+                bad_jwt, _ = await _send_asgi(
+                    "POST",
+                    "/api/v1/workflows",
+                    "172.30.10.250",
+                    [
+                        (b"x-forwarded-for", b"203.0.113.20"),
+                        (b"authorization", b"Bearer forged.jwt"),
+                    ],
+                )
+                assert bad_jwt == 401
+
+            oidc_alice = UserIdentity(
+                actor_id="oidc-alice",
+                username="alice",
+                display_name="Alice",
+                roles=[ApprovalRole.REQUESTER],
+                is_authenticated=True,
+                auth_provider="keycloak",
+            )
+            with patch(
+                "backend.app.api.routes.auth.resolve_authenticated_actor",
+                new=AsyncMock(return_value=oidc_alice),
+            ):
+                a1, h1 = await _send_asgi(
+                    "POST",
+                    "/api/v1/workflows",
+                    "172.30.10.250",
+                    [
+                        (b"x-forwarded-for", b"203.0.113.20"),
+                        (b"authorization", b"Bearer real.oidc.jwt"),
+                    ],
+                )
+                a2, _ = await _send_asgi(
+                    "POST",
+                    "/api/v1/workflows",
+                    "172.30.10.250",
+                    [
+                        (b"x-forwarded-for", b"203.0.113.20"),
+                        (b"authorization", b"Bearer real.oidc.jwt"),
+                    ],
+                )
+                a3, _ = await _send_asgi(
+                    "POST",
+                    "/api/v1/workflows",
+                    "172.30.10.250",
+                    [
+                        (b"x-forwarded-for", b"203.0.113.20"),
+                        (b"authorization", b"Bearer real.oidc.jwt"),
+                    ],
+                )
+                assert h1.get("x-ratelimit-limit") == "2"
+                assert (a1, a2, a3) == (200, 200, 429)
+
+            # Same forwarded client IP using static API key keeps independent quota
+            k1, hk1 = await _send_asgi(
+                "POST",
+                "/api/v1/workflows",
+                "172.30.10.250",
+                [
+                    (b"x-forwarded-for", b"203.0.113.20"),
+                    (b"x-api-key", b"service-key-audit-secret"),
+                ],
+            )
+            k2, _ = await _send_asgi(
+                "POST",
+                "/api/v1/workflows",
+                "172.30.10.250",
+                [
+                    (b"x-forwarded-for", b"203.0.113.20"),
+                    (b"x-api-key", b"service-key-audit-secret"),
+                ],
+            )
+            k3, _ = await _send_asgi(
+                "POST",
+                "/api/v1/workflows",
+                "172.30.10.250",
+                [
+                    (b"x-forwarded-for", b"203.0.113.20"),
+                    (b"x-api-key", b"service-key-audit-secret"),
+                ],
+            )
+            assert hk1.get("x-ratelimit-limit") == "2"
+            assert (k1, k2, k3) == (200, 200, 429)
+
+        asyncio.run(_exercise())
+    finally:
+        store.reset()
+        _restore_settings(saved)

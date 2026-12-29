@@ -193,3 +193,121 @@ def test_production_oidc_allows_disabled_static_api_key(tmp_path: Path) -> None:
     )
     assert file_cfg.validate_configuration() == []
     assert "file-backed-oidc-secret" not in str(file_cfg.get_redacted_summary())
+
+
+def test_production_proxy_trust_validation_positive_and_negative() -> None:
+    """Reject unsafe/mismatched proxy trust while allowing valid narrow CIDRs."""
+    base_prod: dict[str, object] = {
+        "_env_file": None,
+        "ENVIRONMENT": "production",
+        "OIDC_ENABLED": True,
+        "OIDC_ISSUER_URL": "https://sso.example.com/realms/agentforge",
+        "OIDC_WEB_CLIENT_SECRET": SecretStr("prod-oidc-client-secret"),
+        "APP_PUBLIC_BASE_URL": "https://app.example.com",
+        "CORS_ORIGINS": ["https://app.example.com"],
+        "API_KEY_AUTH_ENABLED": False,
+        "BFF_COOKIE_SECURE": True,
+        "OIDC_ALLOW_INSECURE_HTTP": False,
+        "DOCKER_CONTAINER_GATEKEEPER_ENFORCED": True,
+        "AUTO_MERGE_ALLOWED": False,
+        "HOST_EXECUTION_FALLBACK_ALLOWED": False,
+    }
+
+    # 1. Exact production Compose default (172.30.10.250/32) validates cleanly
+    valid_default = Settings(
+        **base_prod,  # type: ignore[arg-type]
+        TLS_PROXY_INTERNAL_IP="172.30.10.250",
+        AGENTFORGE_INTERNAL_SUBNET="172.30.10.0/24",
+        AGENTFORGE_INTERNAL_IP_RANGE="172.30.10.0/25",
+        RATE_LIMIT_TRUSTED_PROXIES=["172.30.10.250/32"],
+    )
+    assert valid_default.validate_configuration() == []
+
+    # 2. Dedicated upstream /28 LB + IPv6 /128 + exact proxy /32 remain valid
+    valid_multi = Settings(
+        **base_prod,  # type: ignore[arg-type]
+        TLS_PROXY_INTERNAL_IP="172.30.10.250",
+        AGENTFORGE_INTERNAL_SUBNET="172.30.10.0/24",
+        AGENTFORGE_INTERNAL_IP_RANGE="172.30.10.0/25",
+        RATE_LIMIT_TRUSTED_PROXIES=[
+            "10.50.2.0/28",
+            "2001:db8:1::10/128",
+            "172.30.10.250/32",
+        ],
+    )
+    assert valid_multi.validate_configuration() == []
+
+    # 3. Custom proxy IP matching custom internal subnet/range passes cleanly
+    valid_custom = Settings(
+        **base_prod,  # type: ignore[arg-type]
+        TLS_PROXY_INTERNAL_IP="10.20.0.250",
+        AGENTFORGE_INTERNAL_SUBNET="10.20.0.0/24",
+        AGENTFORGE_INTERNAL_IP_RANGE="10.20.0.0/25",
+        RATE_LIMIT_TRUSTED_PROXIES=["10.20.0.250/32"],
+    )
+    assert valid_custom.validate_configuration() == []
+
+    # 4. Wildcard & broad RFC1918 / IPv6 ranges MUST be rejected in production
+    for unsafe_cidr in (
+        "0.0.0.0/0",
+        "::/0",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "fd00::/8",
+        "2001:db8::/32",
+    ):
+        bad_broad = Settings(
+            **base_prod,  # type: ignore[arg-type]
+            RATE_LIMIT_TRUSTED_PROXIES=[unsafe_cidr],
+        )
+        errs = bad_broad.validate_configuration()
+        assert errs, f"Expected unsafe CIDR rejection for {unsafe_cidr}"
+
+    # 5. Co-tenant trusting /24, /25, /31 or stale proxy IP mismatch rejected
+    for mismatch in (
+        ["172.30.10.0/24"],
+        ["172.30.10.0/25"],
+        ["172.30.10.250/31"],
+        ["172.30.10.249/32"],
+    ):
+        bad_cotenant = Settings(
+            **base_prod,  # type: ignore[arg-type]
+            TLS_PROXY_INTERNAL_IP="172.30.10.250",
+            AGENTFORGE_INTERNAL_SUBNET="172.30.10.0/24",
+            AGENTFORGE_INTERNAL_IP_RANGE="172.30.10.0/25",
+            RATE_LIMIT_TRUSTED_PROXIES=mismatch,
+        )
+        assert bad_cotenant.validate_configuration(), (
+            f"Expected mismatch error for {mismatch}"
+        )
+
+    # 6. Proxy IP inside dynamic pool or ip_range outside subnet rejected
+    bad_pool = Settings(
+        **base_prod,  # type: ignore[arg-type]
+        TLS_PROXY_INTERNAL_IP="172.30.10.5",
+        AGENTFORGE_INTERNAL_SUBNET="172.30.10.0/24",
+        AGENTFORGE_INTERNAL_IP_RANGE="172.30.10.0/25",
+        RATE_LIMIT_TRUSTED_PROXIES=["172.30.10.5/32"],
+    )
+    assert any(
+        "AGENTFORGE_INTERNAL_IP_RANGE" in e for e in bad_pool.validate_configuration()
+    )
+
+    bad_range = Settings(
+        **base_prod,  # type: ignore[arg-type]
+        TLS_PROXY_INTERNAL_IP="172.30.10.250",
+        AGENTFORGE_INTERNAL_SUBNET="172.30.10.0/24",
+        AGENTFORGE_INTERNAL_IP_RANGE="172.30.99.0/25",
+        RATE_LIMIT_TRUSTED_PROXIES=["172.30.10.250/32"],
+    )
+    assert any("strict subnet" in e for e in bad_range.validate_configuration())
+
+    # 7. Development remains flexible when topology constraints are omitted
+    dev_flex = Settings(
+        _env_file=None,
+        ENVIRONMENT="development",
+        RATE_LIMIT_TRUSTED_PROXIES=["10.0.0.0/8"],
+    )
+    assert dev_flex.validate_configuration() == []

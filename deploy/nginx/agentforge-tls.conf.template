@@ -69,7 +69,7 @@ server {
         add_header Content-Security-Policy "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'" always;
     }
 
-    location /api/ {
+    location ~* ^/api(/|$) {
         limit_req zone=agentforge_api_edge burst=60 nodelay;
         proxy_pass http://agentforge:8000;
         proxy_http_version 1.1;

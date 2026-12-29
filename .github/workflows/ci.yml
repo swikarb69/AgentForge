@@ -365,8 +365,33 @@ jobs:
         run: |
           python scripts/render_keycloak_realm.py --public-base-url https://app.example.com --ssl-required all --output /tmp/ci-realm.json
 
-      - name: Validate TLS Nginx Configuration Syntax
+      - name: Validate TLS Nginx Configuration Syntax & Routing Boundaries
         run: |
+          python - <<'EOF'
+          import pathlib, re, yaml
+          tpl = pathlib.Path('deploy/nginx/agentforge-tls.conf.template').read_text()
+          auth_m = re.search(r'location\s+~\*\s+\^/api/v1/auth/\(login\|callback\)/\?\$\s*\{(.*?)\n    \}', tpl, re.S)
+          api_m = re.search(r'location\s+~\*\s+\^/api\(/\|\$\)\s*\{(.*?)\n    \}', tpl, re.S)
+          spa_m = re.search(r'location\s+/\s*\{(.*?)\n    \}', tpl, re.S)
+          assert auth_m and 'proxy_pass http://agentforge:8000;' in auth_m.group(1)
+          assert api_m and 'proxy_pass http://agentforge:8000;' in api_m.group(1)
+          assert spa_m and 'proxy_pass http://frontend:8080;' in spa_m.group(1)
+          for block in (auth_m.group(1), api_m.group(1), spa_m.group(1)):
+              assert '$proxy_add_x_forwarded_for' not in block
+              assert 'proxy_set_header X-Forwarded-For $remote_addr;' in block
+              assert 'proxy_set_header X-Real-IP $remote_addr;' in block
+              assert 'proxy_set_header Forwarded "";' in block
+              assert 'proxy_set_header True-Client-IP "";' in block
+              assert 'proxy_set_header X-Client-IP "";' in block
+          prod = yaml.safe_load(pathlib.Path('docker-compose.prod.yml').read_text())
+          net = prod['networks']['agentforge-internal']['ipam']['config'][0]
+          assert net['subnet'] == '${AGENTFORGE_INTERNAL_SUBNET:-172.30.10.0/24}'
+          assert net['ip_range'] == '${AGENTFORGE_INTERNAL_IP_RANGE:-172.30.10.0/25}'
+          assert prod['services']['tls-proxy']['networks']['agentforge-internal']['ipv4_address'] == '${TLS_PROXY_INTERNAL_IP:-172.30.10.250}'
+          env = '\n'.join(str(x) for x in prod['services']['agentforge']['environment'])
+          assert 'RATE_LIMIT_TRUSTED_PROXIES=${RATE_LIMIT_TRUSTED_PROXIES:-["172.30.10.250/32"]}' in env
+          assert 'TLS_PROXY_INTERNAL_IP=${TLS_PROXY_INTERNAL_IP:-172.30.10.250}' in env
+          EOF
           mkdir -p /tmp/ci-tls /tmp/ci-nginx-conf
           chmod 0755 /tmp/ci-tls /tmp/ci-nginx-conf
           openssl req -x509 -nodes -newkey rsa:2048 -keyout /tmp/ci-tls/tls.key -out /tmp/ci-tls/tls.crt -days 1 -subj "/CN=app.example.com"

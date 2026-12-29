@@ -78,6 +78,9 @@ class Settings(BaseSettings):
     RATE_LIMIT_DEFAULT_MAX: int = 120
     RATE_LIMIT_IP_MAX: int = 240
     RATE_LIMIT_TRUSTED_PROXIES: list[str] = []
+    TLS_PROXY_INTERNAL_IP: str | None = None
+    AGENTFORGE_INTERNAL_SUBNET: str | None = None
+    AGENTFORGE_INTERNAL_IP_RANGE: str | None = None
 
     # Application Configuration
     APP_NAME: str = "AgentForge"
@@ -460,6 +463,172 @@ class Settings(BaseSettings):
                     "RATE_LIMIT_TRUSTED_PROXIES contains invalid IP/CIDR: "
                     f"{cleaned_cidr!r}."
                 )
+
+        errors.extend(self._validate_proxy_trust_boundary())
+
+        return errors
+
+    def _validate_proxy_trust_boundary(self) -> list[str]:
+        """Validate proxy trust CIDRs and deployment network IPAM consistency."""
+        errors: list[str] = []
+        parsed_trusted: list[
+            tuple[str, ipaddress.IPv4Network | ipaddress.IPv6Network]
+        ] = []
+        for raw_cidr in self.RATE_LIMIT_TRUSTED_PROXIES:
+            cleaned = str(raw_cidr).strip()
+            if not cleaned:
+                continue
+            try:
+                net = ipaddress.ip_network(cleaned, strict=False)
+            except ValueError:
+                continue
+            if (
+                isinstance(net, ipaddress.IPv6Network)
+                and net.network_address.ipv4_mapped is not None
+                and net.prefixlen >= 96
+            ):
+                net = ipaddress.ip_network(
+                    f"{net.network_address.ipv4_mapped}/{net.prefixlen - 96}",
+                    strict=False,
+                )
+            parsed_trusted.append((cleaned, net))
+
+        if self.is_production:
+            for raw_cidr, net in parsed_trusted:
+                if net.prefixlen == 0:
+                    errors.append(
+                        "RATE_LIMIT_TRUSTED_PROXIES must not include wildcard CIDR "
+                        f"{raw_cidr!r} in production."
+                    )
+                elif isinstance(net, ipaddress.IPv4Network):
+                    if net.prefixlen < 16 or (net.is_private and net.prefixlen < 20):
+                        errors.append(
+                            "RATE_LIMIT_TRUSTED_PROXIES CIDR "
+                            f"{raw_cidr!r} is overly broad for production trust."
+                        )
+                    elif net in (
+                        ipaddress.IPv4Network("192.168.0.0/16"),
+                        ipaddress.IPv4Network("172.16.0.0/12"),
+                        ipaddress.IPv4Network("10.0.0.0/8"),
+                        ipaddress.IPv4Network("100.64.0.0/10"),
+                    ):
+                        errors.append(
+                            "RATE_LIMIT_TRUSTED_PROXIES CIDR "
+                            f"{raw_cidr!r} is overly broad for production trust."
+                        )
+                elif net.prefixlen < 64:
+                    errors.append(
+                        "RATE_LIMIT_TRUSTED_PROXIES IPv6 CIDR "
+                        f"{raw_cidr!r} is overly broad for production trust."
+                    )
+
+        internal_subnet: ipaddress.IPv4Network | ipaddress.IPv6Network | None = None
+        if self.AGENTFORGE_INTERNAL_SUBNET and self.AGENTFORGE_INTERNAL_SUBNET.strip():
+            try:
+                internal_subnet = ipaddress.ip_network(
+                    self.AGENTFORGE_INTERNAL_SUBNET.strip(), strict=False
+                )
+            except ValueError:
+                errors.append(
+                    "AGENTFORGE_INTERNAL_SUBNET is invalid: "
+                    f"{self.AGENTFORGE_INTERNAL_SUBNET!r}."
+                )
+
+        internal_ip_range: ipaddress.IPv4Network | ipaddress.IPv6Network | None = None
+        if (
+            self.AGENTFORGE_INTERNAL_IP_RANGE
+            and self.AGENTFORGE_INTERNAL_IP_RANGE.strip()
+        ):
+            try:
+                internal_ip_range = ipaddress.ip_network(
+                    self.AGENTFORGE_INTERNAL_IP_RANGE.strip(), strict=False
+                )
+            except ValueError:
+                errors.append(
+                    "AGENTFORGE_INTERNAL_IP_RANGE is invalid: "
+                    f"{self.AGENTFORGE_INTERNAL_IP_RANGE!r}."
+                )
+
+        tls_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+        if self.TLS_PROXY_INTERNAL_IP and self.TLS_PROXY_INTERNAL_IP.strip():
+            try:
+                addr = ipaddress.ip_address(self.TLS_PROXY_INTERNAL_IP.strip())
+                tls_ip = (
+                    addr.ipv4_mapped
+                    if isinstance(addr, ipaddress.IPv6Address)
+                    and addr.ipv4_mapped is not None
+                    else addr
+                )
+            except ValueError:
+                errors.append(
+                    "TLS_PROXY_INTERNAL_IP must be a single valid IP address: "
+                    f"{self.TLS_PROXY_INTERNAL_IP!r}."
+                )
+
+        if internal_subnet is not None and internal_ip_range is not None:
+            if internal_subnet.version != internal_ip_range.version or (
+                not internal_ip_range.subnet_of(internal_subnet)  # type: ignore[arg-type]
+            ):
+                errors.append(
+                    "AGENTFORGE_INTERNAL_IP_RANGE must be a strict subnet of "
+                    "AGENTFORGE_INTERNAL_SUBNET."
+                )
+
+        if tls_ip is not None and internal_subnet is not None:
+            if tls_ip not in internal_subnet:
+                errors.append(
+                    "TLS_PROXY_INTERNAL_IP must fall within AGENTFORGE_INTERNAL_SUBNET."
+                )
+            elif (
+                isinstance(internal_subnet, ipaddress.IPv4Network)
+                and internal_subnet.prefixlen < 31
+                and tls_ip
+                in (
+                    internal_subnet.network_address,
+                    internal_subnet.broadcast_address,
+                )
+            ):
+                errors.append(
+                    "TLS_PROXY_INTERNAL_IP cannot be network or broadcast address."
+                )
+
+        if tls_ip is not None and internal_ip_range is not None:
+            if tls_ip in internal_ip_range:
+                errors.append(
+                    "TLS_PROXY_INTERNAL_IP must lie outside "
+                    "AGENTFORGE_INTERNAL_IP_RANGE dynamic pool."
+                )
+
+        if internal_ip_range is not None:
+            for raw_cidr, net in parsed_trusted:
+                if net.version == internal_ip_range.version and net.overlaps(
+                    internal_ip_range
+                ):
+                    errors.append(
+                        "RATE_LIMIT_TRUSTED_PROXIES CIDR "
+                        f"{raw_cidr!r} overlaps dynamic container pool "
+                        "AGENTFORGE_INTERNAL_IP_RANGE and would trust co-tenants."
+                    )
+
+        if tls_ip is not None:
+            exact_host_net = ipaddress.ip_network(f"{tls_ip}/{tls_ip.max_prefixlen}")
+            if not any(tls_ip in net for _, net in parsed_trusted):
+                errors.append(
+                    "RATE_LIMIT_TRUSTED_PROXIES must trust exact "
+                    "TLS_PROXY_INTERNAL_IP host."
+                )
+            if internal_subnet is not None:
+                for raw_cidr, net in parsed_trusted:
+                    if (
+                        net.version == internal_subnet.version
+                        and net.overlaps(internal_subnet)
+                        and net != exact_host_net
+                    ):
+                        errors.append(
+                            "RATE_LIMIT_TRUSTED_PROXIES CIDR "
+                            f"{raw_cidr!r} inside AGENTFORGE_INTERNAL_SUBNET must "
+                            f"match exact proxy host {exact_host_net}."
+                        )
 
         return errors
 
