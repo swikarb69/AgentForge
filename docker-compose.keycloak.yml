@@ -12,7 +12,7 @@
 
 services:
   keycloak-postgres:
-    image: postgres:16.8-alpine
+    image: postgres:16.8-alpine@sha256:3b057e1c2c6dfee60a30950096f3fab33be141dbb0fdd7af3d477083de94166c
     container_name: agentforge-keycloak-postgres
     restart: unless-stopped
     environment:
@@ -32,7 +32,7 @@ services:
       - no-new-privileges:true
 
   keycloak:
-    image: quay.io/keycloak/keycloak:26.1.4
+    image: quay.io/keycloak/keycloak:26.1.4@sha256:044a457e04987e1fff756be3d2fa325a4ef420fa356b7034ecc9f1b693c32761
     container_name: agentforge-keycloak-dev
     restart: unless-stopped
     command:

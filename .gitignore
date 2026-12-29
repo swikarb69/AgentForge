@@ -1,7 +1,16 @@
-# Environment & Secrets
+# Environment, Secrets & TLS Private Keys
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+deploy/tls/*
+!deploy/tls/.gitkeep
+backups/
+*.bak
 
 # Python
 __pycache__/

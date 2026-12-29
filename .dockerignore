@@ -2,6 +2,14 @@
 .github
 .env
 .env.*
+*.pem
+*.key
+*.crt
+*.p12
+deploy/tls/
+scripts/
+backups/
+*.bak
 *.pyc
 __pycache__
 tests/

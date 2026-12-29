@@ -3,7 +3,7 @@ services:
   # Mediates container execution strictly for the dedicated execution broker.
   # Isolated on broker-internal network; inaccessible to the main application.
   docker-proxy:
-    image: tecnativa/docker-socket-proxy:latest
+    image: tecnativa/docker-socket-proxy@sha256:be1ac64f33bd82043beb504822a17ba6b71668ea1ad7cf51a9a01d27bb7ab047
     container_name: agentforge-docker-proxy
     restart: unless-stopped
     security_opt:
@@ -46,7 +46,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: agentforge:0.11.0
+      target: broker-runtime
+    image: agentforge-broker:0.11.0
     command: ["uvicorn", "backend.app.execution.broker:broker_app", "--host", "0.0.0.0", "--port", "8001"]
     container_name: agentforge-execution-broker
     restart: unless-stopped
@@ -76,10 +77,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: app-runtime
     image: agentforge:0.11.0
     container_name: agentforge-app
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       - ENVIRONMENT=production
       - APP_NAME=AgentForge

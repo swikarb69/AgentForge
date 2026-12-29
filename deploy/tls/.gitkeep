@@ -1,0 +1,2 @@
+# Placeholder directory for operator-supplied TLS certificates and private keys.
+# Real certificates and private keys (*.pem, *.key, *.crt) are gitignored and MUST NEVER be committed.

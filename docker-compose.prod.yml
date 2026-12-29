@@ -1,0 +1,282 @@
+# ==============================================================================
+# AgentForge Hardened Production Docker Compose Stack
+# ==============================================================================
+# Target Architecture:
+#   Client HTTPS -> tls-proxy (8443) -> frontend (internal) -> agentforge (internal)
+#                                                                |
+#                                                                v
+#                                                       execution-broker -> docker-proxy
+#
+# Usage:
+#   docker compose -f docker-compose.prod.yml up -d
+#
+# Security Properties:
+#   - Zero host port binding on backend (agentforge) or frontend.
+#   - Read-only root filesystems, no-new-privileges, cap_drop ALL where supported.
+#   - OIDC_ENABLED=true, OIDC_ALLOW_INSECURE_HTTP=false, BFF_COOKIE_SECURE=true.
+#   - API_KEY_AUTH_ENABLED defaults to false in OIDC production (optional override).
+#   - AUTO_MERGE_ALLOWED=false and HOST_EXECUTION_FALLBACK_ALLOWED=false enforced.
+# ==============================================================================
+
+services:
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy@sha256:be1ac64f33bd82043beb504822a17ba6b71668ea1ad7cf51a9a01d27bb7ab047
+    container_name: agentforge-docker-proxy
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - CONTAINERS=1
+      - ALLOW_START=1
+      - ALLOW_STOP=1
+      - IMAGES=1
+      - INFO=1
+      - PING=1
+      - VERSION=1
+      - POST=1
+      - BUILD=0
+      - COMMIT=0
+      - CONFIGS=0
+      - DISTRIBUTION=0
+      - EXEC=0
+      - GRPC=0
+      - NETWORKS=0
+      - NODES=0
+      - PLUGINS=0
+      - SERVICES=0
+      - SESSION=0
+      - SWARM=0
+      - SYSTEM=1
+      - TASKS=0
+      - VOLUMES=1
+      - SECRETS=0
+      - LOG_LEVEL=warning
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - broker-internal
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+
+  execution-broker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: broker-runtime
+    image: agentforge-broker:0.11.0
+    command: ["uvicorn", "backend.app.execution.broker:broker_app", "--host", "0.0.0.0", "--port", "8001"]
+    container_name: agentforge-execution-broker
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - ENVIRONMENT=production
+      - LOG_FORMAT=json
+      - DOCKER_HOST=tcp://docker-proxy:2375
+      - DOCKER_CONTAINER_GATEKEEPER_ENFORCED=true
+      - DOCKER_PER_EXECUTION_VOLUMES=true
+      - DOCKER_NAMED_VOLUME=agentforge-ws
+      - EXECUTION_BROKER_AUTH_TOKEN=${EXECUTION_BROKER_AUTH_TOKEN:-}
+      - EXECUTION_BROKER_AUTH_TOKEN_FILE=${EXECUTION_BROKER_AUTH_TOKEN_FILE:-}
+      - EXECUTION_BROKER_WORKSPACE_ROOT=/app/agentforge-broker-workspaces
+    volumes:
+      - agentforge-broker-workspaces:/app/agentforge-broker-workspaces
+    depends_on:
+      - docker-proxy
+    networks:
+      - broker-internal
+      - agentforge-internal
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8001/health"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 6
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+
+  agentforge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: app-runtime
+    image: agentforge:0.11.0
+    container_name: agentforge-app
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - ENVIRONMENT=production
+      - APP_NAME=AgentForge
+      - APP_VERSION=0.11.0
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_FORMAT=json
+      - STORAGE_BACKEND=sqlite
+      - DATABASE_URL=sqlite:////app/agentforge-storage/agentforge.db
+      - AUTO_MERGE_ALLOWED=false
+      - HOST_EXECUTION_FALLBACK_ALLOWED=false
+      - API_KEY_AUTH_ENABLED=${API_KEY_AUTH_ENABLED:-false}
+      - API_KEY=${API_KEY:-}
+      - API_KEY_FILE=${API_KEY_FILE:-}
+      - OIDC_ENABLED=true
+      - OIDC_ISSUER_URL=${OIDC_ISSUER_URL:?OIDC_ISSUER_URL must be set to HTTPS Keycloak realm URL}
+      - OIDC_DISCOVERY_URL=${OIDC_DISCOVERY_URL:-}
+      - OIDC_JWKS_URI=${OIDC_JWKS_URI:-}
+      - OIDC_AUDIENCE=${OIDC_AUDIENCE:-agentforge-api}
+      - OIDC_WEB_CLIENT_ID=${OIDC_WEB_CLIENT_ID:-agentforge-web}
+      - OIDC_WEB_CLIENT_SECRET=${OIDC_WEB_CLIENT_SECRET:-}
+      - OIDC_WEB_CLIENT_SECRET_FILE=${OIDC_WEB_CLIENT_SECRET_FILE:-}
+      - OIDC_ALLOW_INSECURE_HTTP=false
+      - APP_PUBLIC_BASE_URL=${APP_PUBLIC_BASE_URL:?APP_PUBLIC_BASE_URL must be set to canonical HTTPS origin}
+      - OIDC_REDIRECT_URI=${OIDC_REDIRECT_URI:-}
+      - BFF_SESSION_ENABLED=true
+      - BFF_COOKIE_SECURE=true
+      - CORS_ORIGINS=${CORS_ORIGINS:?CORS_ORIGINS must specify explicit HTTPS origin(s)}
+      - EXECUTION_BROKER_URL=http://execution-broker:8001
+      - EXECUTION_BROKER_AUTH_TOKEN=${EXECUTION_BROKER_AUTH_TOKEN:-}
+      - EXECUTION_BROKER_AUTH_TOKEN_FILE=${EXECUTION_BROKER_AUTH_TOKEN_FILE:-}
+      - DOCKER_CONTAINER_GATEKEEPER_ENFORCED=true
+      - DOCKER_PER_EXECUTION_VOLUMES=true
+      - WORKSPACE_ROOT=/app/agentforge-workspaces
+      - AI_PROVIDER=${AI_PROVIDER:-gemini}
+      - GENERATION_PROVIDER=${GENERATION_PROVIDER:-gemini}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_API_KEY_FILE=${GEMINI_API_KEY_FILE:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
+      - GITHUB_TOKEN_FILE=${GITHUB_TOKEN_FILE:-}
+      - SSL_CERT_FILE=${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}
+    volumes:
+      - agentforge-storage:/app/agentforge-storage
+      - agentforge-artifacts:/app/agentforge-artifacts
+      - agentforge-workspaces:/app/agentforge-workspaces
+    depends_on:
+      execution-broker:
+        condition: service_healthy
+    networks:
+      - agentforge-internal
+      - agentforge-egress
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/api/v1/health"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 6
+    deploy:
+      resources:
+        limits:
+          cpus: "2.00"
+          memory: 1G
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    image: agentforge-frontend:0.11.0
+    container_name: agentforge-frontend
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+    depends_on:
+      agentforge:
+        condition: service_healthy
+    networks:
+      - agentforge-internal
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
+  tls-proxy:
+    # Pinned against locally verified nginx:1.27-alpine SHA-256 digest and run non-root (UID/GID 101)
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    container_name: agentforge-tls-proxy
+    user: "101:101"
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${AGENTFORGE_HTTPS_BIND:-127.0.0.1}:${AGENTFORGE_HTTPS_PORT:-3443}:8443"
+    environment:
+      - NGINX_SERVER_NAME=${NGINX_SERVER_NAME:-localhost}
+    tmpfs:
+      - /tmp:uid=101,gid=101
+      - /var/run:uid=101,gid=101
+      - /var/cache/nginx:uid=101,gid=101
+      - /etc/nginx/conf.d:uid=101,gid=101
+    volumes:
+      - ./deploy/nginx/agentforge-tls.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./deploy/nginx/security-headers-tls.conf:/etc/nginx/snippets/security-headers-tls.conf:ro
+      - ${TLS_CERT_PATH:?TLS_CERT_PATH must point to TLS certificate file}:/etc/nginx/tls/tls.crt:ro
+      - ${TLS_KEY_PATH:?TLS_KEY_PATH must point to TLS private key file}:/etc/nginx/tls/tls.key:ro
+    depends_on:
+      frontend:
+        condition: service_healthy
+    networks:
+      - agentforge-internal
+      - edge-public
+    healthcheck:
+      test: ["CMD", "curl", "-fsSk", "https://127.0.0.1:8443/healthz"]
+      interval: 15s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
+networks:
+  agentforge-internal:
+    name: agentforge-internal
+    internal: true
+  broker-internal:
+    name: broker-internal
+    internal: true
+  agentforge-egress:
+    name: agentforge-egress
+  edge-public:
+    name: agentforge-edge-public
+
+volumes:
+  agentforge-storage:
+    name: agentforge-storage
+  agentforge-artifacts:
+    name: agentforge-artifacts
+  agentforge-workspaces:
+    name: agentforge-workspaces
+  agentforge-broker-workspaces:
+    name: agentforge-broker-workspaces
