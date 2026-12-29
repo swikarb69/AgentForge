@@ -1,6 +1,7 @@
 """Unit tests for configuration system, secret management, and safety validation."""
 
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -113,3 +114,82 @@ def test_safety_validation_clean_defaults() -> None:
     settings = Settings()
     errors = settings.validate_configuration()
     assert len(errors) == 0
+
+
+def test_secret_file_loading_and_validation(tmp_path: Path) -> None:
+    """Verify *_FILE secret paths populate SecretStr and reject invalid files."""
+    secret_file = tmp_path / "gemini_key.txt"
+    secret_file.write_text("file-backed-secret-value\n", encoding="utf-8")
+
+    cfg = Settings(
+        _env_file=None,
+        GEMINI_API_KEY_FILE=str(secret_file),
+    )
+    assert cfg.GEMINI_API_KEY is not None
+    assert cfg.GEMINI_API_KEY.get_secret_value() == "file-backed-secret-value"
+    summary = cfg.get_redacted_summary()
+    assert "file-backed-secret-value" not in str(summary)
+
+    empty_file = tmp_path / "empty_key.txt"
+    empty_file.write_text("   \n", encoding="utf-8")
+    with pytest.raises(ValueError, match="must not be empty"):
+        Settings(_env_file=None, API_KEY_FILE=str(empty_file))
+
+    with pytest.raises(ValueError, match="missing or non-file"):
+        Settings(_env_file=None, API_KEY_FILE=str(tmp_path / "nonexistent.txt"))
+
+
+def test_production_oidc_allows_disabled_static_api_key(tmp_path: Path) -> None:
+    """Verify OIDC production can disable legacy shared API keys cleanly."""
+    oidc_prod = Settings(
+        _env_file=None,
+        ENVIRONMENT="production",
+        OIDC_ENABLED=True,
+        OIDC_ISSUER_URL="https://sso.example.com/realms/agentforge",
+        OIDC_WEB_CLIENT_SECRET=SecretStr("prod-oidc-client-secret"),
+        APP_PUBLIC_BASE_URL="https://app.example.com",
+        CORS_ORIGINS=["https://app.example.com"],
+        API_KEY_AUTH_ENABLED=False,
+        API_KEY=None,
+        BFF_COOKIE_SECURE=True,
+        OIDC_ALLOW_INSECURE_HTTP=False,
+        DOCKER_CONTAINER_GATEKEEPER_ENFORCED=True,
+        AUTO_MERGE_ALLOWED=False,
+        HOST_EXECUTION_FALLBACK_ALLOWED=False,
+    )
+    assert oidc_prod.validate_configuration() == []
+
+    # Missing, blank, or whitespace OIDC_WEB_CLIENT_SECRET must fail closed in prod
+    for bad_secret in (None, SecretStr(""), SecretStr("   ")):
+        missing_sec = Settings(
+            _env_file=None,
+            ENVIRONMENT="production",
+            OIDC_ENABLED=True,
+            OIDC_ISSUER_URL="https://sso.example.com/realms/agentforge",
+            OIDC_WEB_CLIENT_SECRET=bad_secret,
+            APP_PUBLIC_BASE_URL="https://app.example.com",
+            CORS_ORIGINS=["https://app.example.com"],
+            API_KEY_AUTH_ENABLED=False,
+            BFF_COOKIE_SECURE=True,
+            OIDC_ALLOW_INSECURE_HTTP=False,
+        )
+        errs = missing_sec.validate_configuration()
+        assert any("OIDC_WEB_CLIENT_SECRET must be configured" in e for e in errs)
+
+    # Secret file injection satisfies OIDC_WEB_CLIENT_SECRET in production
+    oidc_secret_file = tmp_path / "oidc_web_secret.txt"
+    oidc_secret_file.write_text("file-backed-oidc-secret\n", encoding="utf-8")
+    file_cfg = Settings(
+        _env_file=None,
+        ENVIRONMENT="production",
+        OIDC_ENABLED=True,
+        OIDC_ISSUER_URL="https://sso.example.com/realms/agentforge",
+        OIDC_WEB_CLIENT_SECRET_FILE=str(oidc_secret_file),
+        APP_PUBLIC_BASE_URL="https://app.example.com",
+        CORS_ORIGINS=["https://app.example.com"],
+        API_KEY_AUTH_ENABLED=False,
+        BFF_COOKIE_SECURE=True,
+        OIDC_ALLOW_INSECURE_HTTP=False,
+    )
+    assert file_cfg.validate_configuration() == []
+    assert "file-backed-oidc-secret" not in str(file_cfg.get_redacted_summary())

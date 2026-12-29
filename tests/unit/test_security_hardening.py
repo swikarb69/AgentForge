@@ -426,3 +426,371 @@ def test_dependency_audit_ci_failure_enforcement() -> None:
     # Prove NO continue-on-error on security scan steps
     sec_block = ci_content.split("security-scan:")[1].split("test-suite:")[0]
     assert "continue-on-error: true" not in sec_block
+
+
+def test_oidc_production_disables_static_api_key_fallback(
+    client: TestClient,
+) -> None:
+    """Verify OIDC production rejects static X-API-Key when API_KEY_AUTH_ENABLED=False."""  # noqa: E501
+    orig_env = settings.ENVIRONMENT
+    orig_oidc = settings.OIDC_ENABLED
+    orig_auth = settings.API_KEY_AUTH_ENABLED
+    orig_key = settings.API_KEY
+
+    try:
+        settings.ENVIRONMENT = "production"
+        settings.OIDC_ENABLED = True
+        settings.API_KEY_AUTH_ENABLED = False
+        settings.API_KEY = SecretStr("should-not-be-accepted-when-disabled")  # noqa: S106
+
+        res = client.get(
+            "/api/v1/workflows",
+            headers={"x-api-key": "should-not-be-accepted-when-disabled"},
+        )
+        assert res.status_code == 401
+    finally:
+        settings.ENVIRONMENT = orig_env
+        settings.OIDC_ENABLED = orig_oidc
+        settings.API_KEY_AUTH_ENABLED = orig_auth
+        settings.API_KEY = orig_key
+
+
+def test_request_size_limit_rejects_oversized_payload(client: TestClient) -> None:
+    """Verify HTTP Content-Length exceeding MAX_REQUEST_BODY_BYTES is rejected."""
+    res = client.post(
+        "/api/v1/auth/logout",
+        headers={"Content-Length": str(settings.MAX_REQUEST_BODY_BYTES + 1024)},
+    )
+    assert res.status_code == 413
+
+
+def test_production_compose_and_tls_hardening_invariants() -> None:
+    """Verify docker-compose.prod.yml isolates backend/frontend behind TLS proxy."""
+    from pathlib import Path
+
+    prod_compose = Path("docker-compose.prod.yml").read_text(encoding="utf-8")
+    assert "8000:8000" not in prod_compose
+    assert "3000:8080" not in prod_compose
+    assert "docker.sock" in prod_compose
+    expected_digest = (
+        "sha256:be1ac64f33bd82043beb504822a17ba6b71668ea1ad7cf51a9a01d27bb7ab047"
+    )
+    assert expected_digest in prod_compose
+    assert "OIDC_ENABLED=true" in prod_compose
+    assert "API_KEY_AUTH_ENABLED=${API_KEY_AUTH_ENABLED:-false}" in prod_compose
+    assert "AUTO_MERGE_ALLOWED=false" in prod_compose
+    assert "HOST_EXECUTION_FALLBACK_ALLOWED=false" in prod_compose
+
+    tls_tpl = Path("deploy/nginx/agentforge-tls.conf.template").read_text(
+        encoding="utf-8"
+    )
+    assert "ssl_protocols TLSv1.2 TLSv1.3;" in tls_tpl
+    assert "proxy_set_header X-Forwarded-Proto https;" in tls_tpl
+    assert Path("deploy/nginx/security-headers-tls.conf").exists()
+
+    tls_headers = Path("deploy/nginx/security-headers-tls.conf").read_text(
+        encoding="utf-8"
+    )
+    assert "Strict-Transport-Security" in tls_headers
+
+
+def test_external_compose_images_use_sha256_digests_and_ci_permissions() -> None:
+    """Verify Compose external runtime images are SHA-256 pinned and CI least-priv."""
+    import re
+    from pathlib import Path
+
+    for compose_file in (
+        "docker-compose.yml",
+        "docker-compose.prod.yml",
+        "docker-compose.keycloak.yml",
+    ):
+        text = Path(compose_file).read_text(encoding="utf-8")
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("image:"):
+                ref = stripped.split("image:", 1)[1].strip()
+                if not ref.startswith("agentforge"):
+                    assert "@sha256:" in ref, (
+                        f"Unpinned external image in {compose_file}: {ref}"
+                    )
+                    assert ":latest@" not in ref, (
+                        f"Mutable latest tag in {compose_file}: {ref}"
+                    )
+
+    for df_path in (
+        "Dockerfile",
+        "frontend/Dockerfile",
+        "sandbox/Dockerfile",
+    ):
+        df_text = Path(df_path).read_text(encoding="utf-8")
+        for line in df_text.splitlines():
+            stripped = line.strip()
+            if stripped.upper().startswith("FROM "):
+                base_ref = stripped.split()[1]
+                # Internal named multi-stage references (e.g. FROM app-runtime) excluded
+                if ":" in base_ref or "/" in base_ref:
+                    assert "@sha256:" in base_ref, (
+                        f"Unpinned base image in {df_path}: {base_ref}"
+                    )
+
+    # tls-proxy must use curl (Alpine BusyBox wget lacks --no-check-certificate)
+    prod_text = Path("docker-compose.prod.yml").read_text(encoding="utf-8")
+    assert "curl" in prod_text
+    assert "--no-check-certificate" not in prod_text
+
+    ci_text = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert re.search(r"permissions:\s*\n\s*contents:\s*read", ci_text)
+    assert "nginx -t" in ci_text
+    for line in ci_text.splitlines():
+        stripped = line.strip()
+        if "uses:" in stripped and not stripped.startswith("#"):
+            action_ref = stripped.split("uses:", 1)[1].split("#", 1)[0].strip()
+            assert "@" in action_ref, f"Missing ref pin in CI action: {action_ref}"
+            sha_part = action_ref.rsplit("@", 1)[1].strip()
+            assert re.fullmatch(r"[0-9a-f]{40}", sha_part), (
+                f"GitHub Action must be pinned to 40-char commit SHA: {action_ref}"
+            )
+
+
+@pytest.mark.anyio
+async def test_request_size_limit_adversarial_asgi_cases() -> None:
+    """Verify RequestSizeLimitMiddleware handles negative, chunked, and disconnect cases."""  # noqa: E501
+    from fastapi import FastAPI, Request
+
+    from backend.app.main import RequestSizeLimitMiddleware
+
+    handler_invocations = 0
+    received_bytes_in_handler = 0
+    mini_app = FastAPI()
+
+    @mini_app.post("/echo")
+    async def echo_ep(request: Request) -> dict[str, int]:
+        nonlocal handler_invocations, received_bytes_in_handler
+        handler_invocations += 1
+        body = await request.body()
+        received_bytes_in_handler = len(body)
+        return {"size": len(body)}
+
+    wrapped = RequestSizeLimitMiddleware(mini_app)
+
+    async def _run_asgi(
+        headers: list[tuple[bytes, bytes]],
+        events: list[dict[str, object]],
+        *,
+        method: bytes = b"POST",
+    ) -> int:
+        idx = 0
+        resp_status = 0
+
+        async def receive() -> dict[str, object]:
+            nonlocal idx
+            if idx < len(events):
+                ev = events[idx]
+                idx += 1
+                return ev
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg: dict[str, object]) -> None:
+            nonlocal resp_status
+            if msg["type"] == "http.response.start":
+                resp_status = int(msg["status"])  # type: ignore[arg-type]
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method.decode("ascii"),
+            "scheme": "http",
+            "path": "/echo",
+            "raw_path": b"/echo",
+            "query_string": b"",
+            "headers": headers,
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+        await wrapped(scope, receive, send)  # type: ignore[arg-type]
+        return resp_status
+
+    limit = settings.MAX_REQUEST_BODY_BYTES
+
+    # 0. Normal positive and zero Content-Length succeed cleanly
+    assert (
+        await _run_asgi(
+            [(b"content-length", b"2")],
+            [{"type": "http.request", "body": b"{}", "more_body": False}],
+        )
+        == 200
+    )
+    assert received_bytes_in_handler == 2
+    assert (
+        await _run_asgi(
+            [(b"content-length", b"0")],
+            [{"type": "http.request", "body": b"", "more_body": False}],
+        )
+        == 200
+    )
+    assert received_bytes_in_handler == 0
+
+    # 1. Negative, alphabetic, conflicting, and non-ASCII Content-Length rejected
+    assert (
+        await _run_asgi(
+            [(b"content-length", b"-10")],
+            [{"type": "http.request", "body": b"{}", "more_body": False}],
+        )
+        == 400
+    )
+    assert (
+        await _run_asgi(
+            [(b"content-length", b"not-a-number")],
+            [{"type": "http.request", "body": b"{}", "more_body": False}],
+        )
+        == 400
+    )
+    assert (
+        await _run_asgi(
+            [(b"content-length", b"2"), (b"content-length", b"5")],
+            [{"type": "http.request", "body": b"{}", "more_body": False}],
+        )
+        == 400
+    )
+    # Superscript 2 (latin-1 \xb2) and superscript 3 (latin-1 \xb3) where str.isdigit()
+    # alone would be True while int() would raise ValueError.
+    assert (
+        await _run_asgi(
+            [(b"content-length", "\u00b2".encode("latin-1"))],
+            [{"type": "http.request", "body": b"{}", "more_body": False}],
+        )
+        == 400
+    )
+    assert (
+        await _run_asgi(
+            [(b"content-length", "\u00b3".encode("latin-1"))],
+            [{"type": "http.request", "body": b"{}", "more_body": False}],
+        )
+        == 400
+    )
+
+    # 2. Declared oversized Content-Length rejected cleanly
+    assert (
+        await _run_asgi(
+            [(b"content-length", str(limit + 1).encode("ascii"))],
+            [{"type": "http.request", "body": b"{}", "more_body": False}],
+        )
+        == 413
+    )
+
+    # 3. Missing Content-Length and chunked streams > limit rejected BEFORE handler
+    invocations_before_stream = handler_invocations
+    oversized_chunks = [
+        {"type": "http.request", "body": b"a" * 65536, "more_body": True}
+        for _ in range((limit // 65536) + 2)
+    ]
+    oversized_chunks.append({"type": "http.request", "body": b"", "more_body": False})
+    assert (
+        await _run_asgi([(b"transfer-encoding", b"chunked")], oversized_chunks) == 413
+    )
+    assert await _run_asgi([], oversized_chunks) == 413
+    assert handler_invocations == invocations_before_stream
+
+    # 4. Exactly at limit across multiple chunks succeeds and preserves full body
+    before_exact = handler_invocations
+    half = limit // 2
+    rem = limit - half
+    status_exact = await _run_asgi(
+        [],
+        [
+            {"type": "http.request", "body": b"x" * half, "more_body": True},
+            {"type": "http.request", "body": b"y" * rem, "more_body": False},
+        ],
+    )
+    assert status_exact == 200
+    assert handler_invocations == before_exact + 1
+    assert received_bytes_in_handler == limit
+
+    # 5. Client disconnect during pre-body upload aborts cleanly before handler entry
+    # and without sending invalid post-disconnect HTTP responses over a closed socket.
+    sent_events_on_disc: list[dict[str, object]] = []
+    disc_idx = 0
+
+    async def disc_receive() -> dict[str, object]:
+        nonlocal disc_idx
+        disc_events = [
+            {"type": "http.request", "body": b"abc", "more_body": True},
+            {"type": "http.disconnect"},
+        ]
+        ev = disc_events[disc_idx]
+        disc_idx += 1
+        return ev
+
+    async def disc_send(msg: dict[str, object]) -> None:
+        sent_events_on_disc.append(msg)
+
+    disc_scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/echo",
+        "raw_path": b"/echo",
+        "query_string": b"",
+        "headers": [],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    await wrapped(disc_scope, disc_receive, disc_send)  # type: ignore[arg-type]
+    assert sent_events_on_disc == []
+    assert handler_invocations == before_exact + 1
+
+    # 6. GET request with unexpected streamed >2 MiB body fails closed cleanly (413)
+    @mini_app.get("/get-body")
+    async def get_body_ep(request: Request) -> dict[str, int]:
+        return {"size": len(await request.body())}
+
+    async def _run_get_body() -> int:
+        gi = 0
+        gs = 0
+
+        async def grec() -> dict[str, object]:
+            nonlocal gi
+            ev = (
+                oversized_chunks[gi]
+                if gi < len(oversized_chunks)
+                else {"type": "http.request", "body": b"", "more_body": False}
+            )
+            gi += 1
+            return ev
+
+        async def gsend(msg: dict[str, object]) -> None:
+            nonlocal gs
+            if msg["type"] == "http.response.start":
+                gs = int(msg["status"])  # type: ignore[arg-type]
+
+        gscope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/get-body",
+            "raw_path": b"/get-body",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+        await wrapped(gscope, grec, gsend)  # type: ignore[arg-type]
+        return gs
+
+    assert await _run_get_body() == 413
+
+    # 7. Non-HTTP (websocket) scope passes straight through untouched
+    ws_called = False
+
+    async def ws_app(scope: object, receive: object, send: object) -> None:
+        nonlocal ws_called
+        ws_called = True
+
+    ws_wrapped = RequestSizeLimitMiddleware(ws_app)  # type: ignore[arg-type]
+    await ws_wrapped({"type": "websocket"}, disc_receive, disc_send)  # type: ignore[arg-type]
+    assert ws_called is True

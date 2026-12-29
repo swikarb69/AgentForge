@@ -1475,6 +1475,7 @@ def test_trusted_public_oidc_url_validation_and_host_spoofing_protection(
         OIDC_ENABLED=True,
         OIDC_ISSUER_URL="https://sso.example.com/realms/agentforge",
         OIDC_AUDIENCE="agentforge-api",
+        OIDC_WEB_CLIENT_SECRET=SecretStr("prod-bff-client-secret"),
         APP_PUBLIC_BASE_URL="https://app.example.com",
         OIDC_REDIRECT_URI="https://app.example.com/api/v1/auth/callback",
         OIDC_ALLOW_INSECURE_HTTP=False,
@@ -1756,7 +1757,16 @@ def test_keycloak_realm_configuration_security_and_scopes() -> None:
         "http://localhost:3000",
     ]
     assert all("*" not in o and o != "+" for o in web_c["webOrigins"])
-    assert "*" not in web_c["attributes"]["post.logout.redirect.uris"]
+    post_logout_raw = web_c["attributes"]["post.logout.redirect.uris"]
+    assert "*" not in post_logout_raw
+    # Keycloak 26 parses multiple post.logout.redirect.uris using '##' delimiters.
+    assert " " not in post_logout_raw
+    assert post_logout_raw.split("##") == [
+        "http://localhost:8000/",
+        "http://localhost:8000/login",
+        "http://localhost:3000/",
+        "http://localhost:3000/login",
+    ]
 
     # Keycloak 26.1.4 'basic' scope provides 'sub'; 'roles' provides role claim mapper.
     # Exact match prevents unintended default scopes from leaking extra claims.
@@ -1804,3 +1814,42 @@ def test_keycloak_realm_configuration_security_and_scopes() -> None:
     errs = prod_insecure.validate_configuration()
     assert any("OIDC_ALLOW_INSECURE_HTTP cannot be enabled" in e for e in errs)
     assert any("BFF_COOKIE_SECURE must be true" in e for e in errs)
+
+
+def test_render_keycloak_realm_for_production_https() -> None:
+    """Verify production Keycloak realm renderer enforces HTTPS, PKCE, and ##."""
+    from scripts.render_keycloak_realm import render_keycloak_realm
+
+    rendered = render_keycloak_realm(
+        public_base_url="https://agentforge.example.com/",
+        ssl_required="all",
+    )
+    assert rendered["sslRequired"] == "all"
+    assert "users" not in rendered
+    assert rendered["bruteForceProtected"] is True
+    assert rendered["revokeRefreshToken"] is True
+    assert rendered["refreshTokenMaxReuse"] == 0
+
+    clients = {c["clientId"]: c for c in rendered["clients"]}
+    web_c = clients["agentforge-web"]
+    assert "secret" not in web_c
+    assert web_c["webOrigins"] == ["https://agentforge.example.com"]
+    assert web_c["redirectUris"] == [
+        "https://agentforge.example.com/api/v1/auth/callback"
+    ]
+    assert web_c["attributes"]["pkce.code.challenge.method"] == "S256"
+    assert web_c["attributes"]["post.logout.redirect.uris"] == (
+        "https://agentforge.example.com/##https://agentforge.example.com/login"
+    )
+
+    with pytest.raises(ValueError, match="HTTPS is required"):
+        render_keycloak_realm(
+            public_base_url="http://agentforge.example.com",
+            ssl_required="all",
+        )
+
+    with pytest.raises(ValueError, match="Wildcard characters"):
+        render_keycloak_realm(
+            public_base_url="https://*.example.com",
+            ssl_required="all",
+        )

@@ -152,3 +152,115 @@ def test_ready_and_metrics_exempt_from_api_key_auth(
 
     resp_metrics = client.get("/api/v1/metrics")
     assert resp_metrics.status_code == 200
+    assert "operations" in resp_metrics.json()
+
+
+def test_readiness_probes_execution_broker_and_oidc(client: TestClient) -> None:
+    """Verify /api/v1/ready probes HTTP execution broker and OIDC readiness cleanly."""
+    orig_broker = settings.EXECUTION_BROKER_URL
+    orig_oidc = settings.OIDC_ENABLED
+    orig_issuer = settings.OIDC_ISSUER_URL
+    try:
+        settings.EXECUTION_BROKER_URL = "http://execution-broker:8001"
+        settings.OIDC_ENABLED = True
+        settings.OIDC_ISSUER_URL = "https://sso.example.com/realms/agentforge"
+
+        with patch(
+            "backend.app.execution.docker_runner.BrokerDockerClient.is_available",
+            return_value=True,
+        ):
+            resp = client.get("/api/v1/ready")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["checks"]["docker_sandbox"]["status"] == "ok"
+            assert data["checks"]["docker_sandbox"]["details"]["mode"] == "broker"
+            assert data["checks"]["oidc"]["status"] == "ok"
+    finally:
+        settings.EXECUTION_BROKER_URL = orig_broker
+        settings.OIDC_ENABLED = orig_oidc
+        settings.OIDC_ISSUER_URL = orig_issuer
+
+
+def test_structured_logging_scrubs_secrets() -> None:
+    """Verify structured log formatter and filter never emit credentials or cookies."""
+    import json
+    import logging
+
+    from backend.app.core.logging_config import (
+        RedactingLogFilter,
+        StructuredJsonFormatter,
+    )
+
+    formatter = StructuredJsonFormatter()
+    redactor = RedactingLogFilter()
+    record = logging.LogRecord(
+        name="agentforge.test",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg=(
+            "Auth header Bearer eyJhbGciOiJSUzI1NiJ9.abcdef123456 failed with "
+            "key AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz123456 and cookie "
+            "agentforge_session=raw-session-secret-value"
+        ),
+        args=(),
+        exc_info=None,
+    )
+    redactor.filter(record)
+    rendered = formatter.format(record)
+    parsed = json.loads(rendered)
+    assert "eyJhbGciOiJSUzI1NiJ9" not in parsed["message"]
+    assert "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz123456" not in parsed["message"]
+    assert "raw-session-secret-value" not in parsed["message"]
+    assert "[REDACTED]" in parsed["message"]
+
+
+def test_production_metrics_requires_auth_unless_opted_in(client: TestClient) -> None:
+    """Verify /api/v1/metrics requires auth in production unless explicitly enabled."""
+    orig_env = settings.ENVIRONMENT
+    orig_pub_metrics = settings.PUBLIC_METRICS_ENABLED
+    orig_key = settings.API_KEY
+    orig_auth = settings.API_KEY_AUTH_ENABLED
+    try:
+        settings.ENVIRONMENT = "production"
+        settings.PUBLIC_METRICS_ENABLED = False
+        settings.API_KEY_AUTH_ENABLED = True
+        settings.API_KEY = SecretStr("metrics-prod-key")
+
+        assert client.get("/api/v1/metrics").status_code == 401
+        assert client.get("/api/v1/health").status_code == 200
+        assert client.get("/api/v1/ready").status_code in (200, 503)
+
+        authed = client.get(
+            "/api/v1/metrics", headers={"X-API-Key": "metrics-prod-key"}
+        )
+        assert authed.status_code == 200
+
+        settings.PUBLIC_METRICS_ENABLED = True
+        assert client.get("/api/v1/metrics").status_code == 200
+    finally:
+        settings.ENVIRONMENT = orig_env
+        settings.PUBLIC_METRICS_ENABLED = orig_pub_metrics
+        settings.API_KEY = orig_key
+        settings.API_KEY_AUTH_ENABLED = orig_auth
+
+
+@pytest.mark.anyio
+async def test_broker_lifespan_configures_json_redacting_logging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify execution broker lifespan initializes JSON logging and scrubs secrets."""
+    import logging
+
+    from backend.app.core.logging_config import StructuredJsonFormatter
+    from backend.app.execution.broker import broker_app, broker_lifespan
+
+    monkeypatch.setattr(settings, "LOG_FORMAT", "json")
+    monkeypatch.setattr(
+        settings, "EXECUTION_BROKER_AUTH_TOKEN", SecretStr("broker-test-secret")
+    )
+    async with broker_lifespan(broker_app):
+        root = logging.getLogger()
+        assert any(
+            isinstance(h.formatter, StructuredJsonFormatter) for h in root.handlers
+        )
