@@ -274,10 +274,11 @@ docker compose -f docker-compose.yml -f docker-compose.frontend.yml up -d
 | **Artifacts & Workspaces Lifecycle** | [docs/artifact_workspace_lifecycle_runbook.md](docs/artifact_workspace_lifecycle_runbook.md) |
 | **Security Incident Response** | [docs/security_operations_runbook.md](docs/security_operations_runbook.md) |
 | **Monitoring & Maintenance** | [docs/monitoring_and_maintenance_runbook.md](docs/monitoring_and_maintenance_runbook.md) |
+| **External Infra Blueprint & DR** | [docs/production_infrastructure_blueprint.md](docs/production_infrastructure_blueprint.md), [docs/production_backup_and_disaster_recovery.md](docs/production_backup_and_disaster_recovery.md) |
 | **Keycloak OIDC & Identity** | [docs/keycloak-authentication.md](docs/keycloak-authentication.md) |
 | **Security Architecture** | [docs/security.md](docs/security.md) |
 | **Cutover Checklist (28 Steps)** | [docs/production-cutover-checklist.md](docs/production-cutover-checklist.md) |
-| **Readiness & Audit Trail** | [docs/production_readiness_assessment.md](docs/production_readiness_assessment.md), [docs/phase_5_14_persistence_audit.md](docs/phase_5_14_persistence_audit.md), [docs/phase_5_15_documentation_audit.md](docs/phase_5_15_documentation_audit.md) |
+| **Readiness & Audit Trail** | [docs/production_readiness_assessment.md](docs/production_readiness_assessment.md), [docs/phase_5_14_persistence_audit.md](docs/phase_5_14_persistence_audit.md), [docs/phase_5_15_documentation_audit.md](docs/phase_5_15_documentation_audit.md), [docs/phase_5_16_production_readiness_matrix.md](docs/phase_5_16_production_readiness_matrix.md) |
 
 Endpoints:
 - Health Check: `http://localhost:8000/api/v1/health`
