@@ -8,10 +8,15 @@ conflict detection, and stale IN_PROGRESS lease recovery.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import json
+import os
 import sqlite3
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -30,7 +35,11 @@ from backend.app.approval.exceptions import (
 )
 from backend.app.approval.models import ApprovalRequest
 from backend.app.approval.release_models import ReleaseExecutionRecord
-from backend.app.core.db_maintenance import backup_sqlite_database
+from backend.app.core.db_maintenance import (
+    backup_sqlite_database,
+    compute_sqlite_state_digest,
+    verify_sqlite_backup,
+)
 from backend.app.core.service_history import (
     delete_execution_sync,
     delete_generation_sync,
@@ -57,6 +66,112 @@ if TYPE_CHECKING:
     from backend.app.approval.audit import AuditEventRecord
 
 _T = TypeVar("_T")
+_STILL_ACTIVE_EXIT_CODE = 259
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Return True if an OS process with ``pid`` appears alive."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return True
+        kernel32 = windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            err = ctypes.get_last_error()
+            return err == 5  # ERROR_ACCESS_DENIED -> exists under different token
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) == 0:
+                return False
+            return int(exit_code.value) == _STILL_ACTIVE_EXIT_CODE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+@contextmanager
+def _cross_process_migration_lock(
+    lock_path: Path,
+    *,
+    timeout_seconds: float = 60.0,
+    lease_ttl_seconds: float = 120.0,
+) -> Iterator[None]:
+    """Serialize database initialization/migrations across independent OS processes."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    owner_id = f"{os.getpid()}-{uuid4().hex}"
+    deadline = time.monotonic() + timeout_seconds
+
+    while True:
+        now = time.time()
+        payload = json.dumps(
+            {
+                "owner_id": owner_id,
+                "pid": os.getpid(),
+                "acquired_at": now,
+                "expires_at": now + lease_ttl_seconds,
+            }
+        ).encode("utf-8")
+        try:
+            fd = os.open(
+                str(lock_path),
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o600,
+            )
+            try:
+                os.write(fd, payload)
+                with contextlib.suppress(OSError):
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+            break
+        except FileExistsError:
+            should_reclaim = False
+            try:
+                raw_text = lock_path.read_text(encoding="utf-8")
+                info = json.loads(raw_text)
+                expires_at = float(info.get("expires_at", 0.0))
+                holder_pid = info.get("pid")
+                if expires_at <= time.time():
+                    should_reclaim = True
+                elif isinstance(holder_pid, int) and not _pid_is_alive(holder_pid):
+                    should_reclaim = True
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                with contextlib.suppress(FileNotFoundError):
+                    if time.time() - lock_path.stat().st_mtime > 2.0:
+                        should_reclaim = True
+
+            if should_reclaim:
+                with contextlib.suppress(OSError):
+                    lock_path.unlink(missing_ok=True)
+                continue
+
+            if time.monotonic() >= deadline:
+                raise ApprovalError(
+                    f"Timed out waiting for migration lock '{lock_path}'."
+                ) from None
+            time.sleep(0.025)
+
+    try:
+        yield
+    finally:
+        try:
+            existing = json.loads(lock_path.read_text(encoding="utf-8"))
+            if existing.get("owner_id") == owner_id:
+                lock_path.unlink(missing_ok=True)
+        except Exception:
+            with contextlib.suppress(OSError):
+                lock_path.unlink(missing_ok=True)
 
 
 class ReleaseReservationStatus(StrEnum):
@@ -119,14 +234,18 @@ class SqliteGovernanceStore:
                 self._mem_conn.row_factory = sqlite3.Row
 
         if not self._is_memory:
-            Path(self._db_target).parent.mkdir(parents=True, exist_ok=True)
-
-        conn = self._connect()
-        try:
+            db_path_obj = Path(self._db_target)
+            db_path_obj.parent.mkdir(parents=True, exist_ok=True)
+            lock_file = Path(f"{db_path_obj}.migration.lock")
+            with _cross_process_migration_lock(lock_file):
+                conn = self._connect()
+                try:
+                    self._init_schema(conn)
+                finally:
+                    conn.close()
+        else:
+            conn = self._connect()
             self._init_schema(conn)
-        finally:
-            if not self._is_memory:
-                conn.close()
 
     def _connect(self) -> sqlite3.Connection:
         if self._is_memory:
@@ -138,17 +257,24 @@ class SqliteGovernanceStore:
         conn = sqlite3.connect(self._db_target, timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA journal_mode=WAL")
+        for attempt in range(5):
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
-    def _maybe_backup_before_v5_upgrade(self, conn: sqlite3.Connection) -> None:
-        """Create one verified pre-v5 backup when upgrading a pre-v5 disk DB."""
+    def _ensure_v5_pre_upgrade_backup(self, conn: sqlite3.Connection) -> Path | None:
+        """Guarantee a verified fresh backup matching exact pre-v5 DB state."""
         if self._is_memory:
-            return
-        db_file = Path(self._db_target)
+            return None
+        db_file = Path(self._db_target).resolve()
         if not db_file.is_file():
-            return
+            return None
         has_migrations = conn.execute(
             """
             SELECT 1 FROM sqlite_master
@@ -156,27 +282,74 @@ class SqliteGovernanceStore:
             """
         ).fetchone()
         if has_migrations is None:
-            return
+            return None
         row = conn.execute(
             "SELECT COALESCE(MAX(version), 0) AS max_ver FROM schema_migrations"
         ).fetchone()
         max_ver = int(row["max_ver"]) if row is not None else 0
         if max_ver <= 0 or max_ver >= 5:
-            return
-        if list(db_file.parent.glob(f"{db_file.name}.pre-v5.*.bak")):
-            return
+            return None
+
+        current_state_digest, _ = compute_sqlite_state_digest(conn)
+
+        candidates = sorted(
+            db_file.parent.glob(f"{db_file.name}.pre-v5.*.bak"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for cand in candidates:
+            manifest_path = Path(f"{cand}.sha256.json")
+            if not manifest_path.is_file():
+                continue
+            try:
+                mf = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(mf, dict):
+                continue
+            if (
+                mf.get("source_db") == str(db_file)
+                and mf.get("source_schema_version") == max_ver
+                and mf.get("source_state_digest") == current_state_digest
+            ):
+                # Existing backup claims exact current state; verify fail-closed.
+                verify_sqlite_backup(
+                    cand,
+                    require_manifest=True,
+                    expected_source_db=db_file,
+                    expected_schema_version=max_ver,
+                    expected_state_digest=current_state_digest,
+                )
+                return cand
+
         ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        backup_path = db_file.parent / f"{db_file.name}.pre-v5.{ts}.bak"
-        backup_sqlite_database(db_file, backup_path, write_manifest=True)
+        backup_path = (
+            db_file.parent
+            / f"{db_file.name}.pre-v5.{ts}_{os.getpid()}_{uuid4().hex[:8]}.bak"
+        )
+        backup_sqlite_database(
+            db_file,
+            backup_path,
+            write_manifest=True,
+            expected_state_digest=current_state_digest,
+        )
+        verify_sqlite_backup(
+            backup_path,
+            require_manifest=True,
+            expected_source_db=db_file,
+            expected_schema_version=max_ver,
+            expected_state_digest=current_state_digest,
+        )
+        return backup_path
 
     def _init_schema(self, conn: sqlite3.Connection) -> None:
         with self._lock:
             conn.execute("PRAGMA foreign_keys=ON")
-            self._maybe_backup_before_v5_upgrade(conn)
             if conn.in_transaction:
                 conn.commit()
             conn.execute("BEGIN IMMEDIATE")
             try:
+                self._ensure_v5_pre_upgrade_backup(conn)
                 self._apply_schema_ddl(conn)
                 conn.commit()
             except Exception:

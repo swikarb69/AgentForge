@@ -33,8 +33,79 @@ def _restrict_file_permissions(path: Path) -> None:
         os.chmod(path, 0o600)
 
 
-def _inspect_sqlite_file(db_path: Path) -> tuple[str, dict[str, int]]:
-    """Run PRAGMA integrity_check and capture per-table row counts."""
+def _encode_sqlite_cell(val: Any) -> Any:
+    if isinstance(val, bytes):
+        return {"__bytes_hex__": val.hex()}
+    return val
+
+
+def compute_sqlite_state_digest(conn: sqlite3.Connection) -> tuple[str, int]:
+    """Compute canonical SHA-256 digest of schema, table rows, and max version."""
+    hasher = hashlib.sha256()
+    master_rows = conn.execute(
+        """
+        SELECT type, name, COALESCE(sql, '')
+        FROM sqlite_master
+        WHERE name NOT LIKE 'sqlite_%'
+        ORDER BY type ASC, name ASC
+        """
+    ).fetchall()
+    for obj_type, name, sql in master_rows:
+        line = json.dumps(
+            ["ddl", str(obj_type), str(name), str(sql)],
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+        hasher.update(line.encode("utf-8"))
+
+    schema_ver = 0
+    has_mig = conn.execute(
+        """
+        SELECT 1 FROM sqlite_master
+        WHERE type = 'table' AND name = 'schema_migrations'
+        """
+    ).fetchone()
+    if has_mig is not None:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"
+        ).fetchone()
+        schema_ver = int(row[0]) if row is not None else 0
+
+    tables = [str(r[1]) for r in master_rows if str(r[0]) == "table"]
+    for table in sorted(tables):
+        if not _VALID_TABLE_NAME.fullmatch(table):
+            raise ValueError(f"Unsafe SQLite table identifier rejected: {table!r}")
+        hasher.update(f"table:{table}\n".encode())
+        try:
+            rows = conn.execute(
+                f'SELECT * FROM "{table}" ORDER BY rowid ASC'  # noqa: S608  # nosec B608
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = sorted(
+                conn.execute(
+                    f'SELECT * FROM "{table}"'  # noqa: S608  # nosec B608
+                ).fetchall(),
+                key=lambda r: json.dumps(
+                    [_encode_sqlite_cell(c) for c in r],
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                ),
+            )
+        for row_vals in rows:
+            encoded = json.dumps(
+                [_encode_sqlite_cell(c) for c in row_vals],
+                separators=(",", ":"),
+                ensure_ascii=True,
+            )
+            hasher.update(encoded.encode("utf-8"))
+
+    return hasher.hexdigest(), schema_ver
+
+
+def _inspect_sqlite_file(
+    db_path: Path,
+) -> tuple[str, dict[str, int], str, int]:
+    """Run PRAGMA integrity_check, row counts, and canonical state digest."""
     conn = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True, timeout=30.0)
     try:
         conn.execute("PRAGMA busy_timeout=30000")
@@ -55,7 +126,8 @@ def _inspect_sqlite_file(db_path: Path) -> tuple[str, dict[str, int]]:
                 f'SELECT COUNT(*) FROM "{table}"'  # noqa: S608  # nosec B608
             ).fetchone()
             counts[table] = int(row[0])
-        return integ, counts
+        state_digest, schema_ver = compute_sqlite_state_digest(conn)
+        return integ, counts, state_digest, schema_ver
     finally:
         conn.close()
 
@@ -65,6 +137,7 @@ def backup_sqlite_database(
     dest_db: Path,
     *,
     write_manifest: bool = True,
+    expected_state_digest: str | None = None,
 ) -> dict[str, Any]:
     """Create an online WAL-consistent SQLite backup with SHA-256 verification."""
     src = source_db.resolve()
@@ -82,6 +155,7 @@ def backup_sqlite_database(
     )
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
+    tmp_manifest_path: Path | None = None
 
     try:
         src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30.0)
@@ -93,31 +167,57 @@ def backup_sqlite_database(
             dst_conn.close()
             src_conn.close()
 
-        integ, counts = _inspect_sqlite_file(tmp_path)
+        integ, counts, snap_state_digest, snap_schema_ver = _inspect_sqlite_file(
+            tmp_path
+        )
         if integ != "ok":
             raise RuntimeError(f"Backup integrity check failed: {integ}")
+        if expected_state_digest is not None and not hmac.compare_digest(
+            expected_state_digest, snap_state_digest
+        ):
+            raise RuntimeError(
+                "Source database mutated while creating pre-migration backup."
+            )
 
-        os.replace(tmp_path, dest)
-        _restrict_file_permissions(dest)
+        backup_size = tmp_path.stat().st_size
+        backup_sha = _compute_sha256(tmp_path)
+        manifest: dict[str, Any] = {
+            "backup_file": str(dest),
+            "source_db": str(src),
+            "source_schema_version": snap_schema_ver,
+            "source_state_digest": snap_state_digest,
+            "size_bytes": backup_size,
+            "sha256": backup_sha,
+            "integrity_check": integ,
+            "table_counts": counts,
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+
+        if write_manifest:
+            mf_fd, mf_name = tempfile.mkstemp(
+                prefix=f".{dest.name}.manifest.", suffix=".tmp", dir=str(dest.parent)
+            )
+            tmp_manifest_path = Path(mf_name)
+            manifest_text = json.dumps(manifest, indent=2) + "\n"
+            with os.fdopen(mf_fd, "w", encoding="utf-8") as handle:
+                handle.write(manifest_text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, dest)
+            _restrict_file_permissions(dest)
+            manifest_path = Path(f"{dest}.sha256.json")
+            os.replace(tmp_manifest_path, manifest_path)
+            _restrict_file_permissions(manifest_path)
+        else:
+            os.replace(tmp_path, dest)
+            _restrict_file_permissions(dest)
     except Exception:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
+        if tmp_manifest_path is not None and tmp_manifest_path.exists():
+            tmp_manifest_path.unlink(missing_ok=True)
         raise
 
-    manifest: dict[str, Any] = {
-        "backup_file": str(dest),
-        "size_bytes": dest.stat().st_size,
-        "sha256": _compute_sha256(dest),
-        "integrity_check": integ,
-        "table_counts": counts,
-        "created_at": datetime.now(UTC).isoformat(),
-    }
-    if write_manifest:
-        manifest_path = Path(f"{dest}.sha256.json")
-        manifest_path.write_text(
-            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-        )
-        _restrict_file_permissions(manifest_path)
     return manifest
 
 
@@ -143,6 +243,9 @@ def verify_sqlite_backup(
     *,
     manifest_path: Path | None = None,
     require_manifest: bool = True,
+    expected_source_db: Path | None = None,
+    expected_schema_version: int | None = None,
+    expected_state_digest: str | None = None,
 ) -> dict[str, Any]:
     """Verify SQLite backup integrity and mandatory SHA-256 manifest match."""
     if backup_db.is_symlink():
@@ -155,6 +258,7 @@ def verify_sqlite_backup(
     actual_sha = _compute_sha256(bak)
     resolved_manifest = manifest_path or Path(f"{bak}.sha256.json")
     manifest_verified = False
+    manifest_data: dict[str, Any] | None = None
 
     if resolved_manifest.exists():
         if resolved_manifest.is_symlink() or not resolved_manifest.is_file():
@@ -163,6 +267,22 @@ def verify_sqlite_backup(
         expected_sha = _validate_manifest_schema(manifest_data, actual_size=actual_size)
         if not hmac.compare_digest(expected_sha, actual_sha):
             raise ValueError(f"Backup checksum mismatch against {resolved_manifest}.")
+        if expected_source_db is not None:
+            if manifest_data.get("source_db") != str(expected_source_db.resolve()):
+                raise ValueError(
+                    "Backup manifest source_db does not match target database."
+                )
+        if expected_schema_version is not None:
+            if manifest_data.get("source_schema_version") != expected_schema_version:
+                raise ValueError(
+                    "Backup manifest source_schema_version does not match."
+                )
+        if expected_state_digest is not None:
+            m_digest = str(manifest_data.get("source_state_digest", ""))
+            if not hmac.compare_digest(m_digest, expected_state_digest):
+                raise ValueError(
+                    "Backup manifest source_state_digest does not match database state."
+                )
         manifest_verified = True
     elif require_manifest:
         raise ValueError(
@@ -176,9 +296,15 @@ def verify_sqlite_backup(
             bak.name,
         )
 
-    integ, counts = _inspect_sqlite_file(bak)
+    integ, counts, snap_state_digest, snap_schema_ver = _inspect_sqlite_file(bak)
     if integ != "ok":
         raise RuntimeError(f"Backup integrity check failed: {integ}")
+    if expected_state_digest is not None and not hmac.compare_digest(
+        snap_state_digest, expected_state_digest
+    ):
+        raise ValueError(
+            "Backup SQLite content digest does not match expected database state."
+        )
 
     return {
         "backup_file": str(bak),
@@ -187,6 +313,9 @@ def verify_sqlite_backup(
         "manifest_verified": manifest_verified,
         "integrity_check": integ,
         "table_counts": counts,
+        "source_schema_version": snap_schema_ver,
+        "source_state_digest": snap_state_digest,
+        "manifest": manifest_data,
     }
 
 
@@ -245,7 +374,7 @@ def restore_sqlite_database(
             tmp_path.unlink(missing_ok=True)
         raise
 
-    post_integ, post_counts = _inspect_sqlite_file(target)
+    post_integ, post_counts, _, _ = _inspect_sqlite_file(target)
     if post_integ != "ok":
         raise RuntimeError(f"Post-restore integrity check failed: {post_integ}")
 
