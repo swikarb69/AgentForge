@@ -10,10 +10,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
+import backend.app.core.rate_limit as rl_mod
 from backend.app.approval.identity import ApprovalRole, UserIdentity
 from backend.app.core.config import Settings, settings
 from backend.app.core.rate_limit import (
@@ -314,8 +316,11 @@ def test_identity_spoofing_and_trusted_proxy_extraction() -> None:
         _restore_settings(saved)
 
 
-def test_concurrent_requests_enforce_exact_sqlite_limit() -> None:
+def test_concurrent_requests_enforce_exact_sqlite_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Concurrent callers hitting SQLite WAL store cannot race past ceiling."""
+    monkeypatch.setattr(rl_mod, "_current_timestamp", lambda: 1_700_000_010.0)
     with tempfile.TemporaryDirectory() as td:
         db_file = Path(td) / "concurrent_rl.db"
         store = SqliteRateLimitStore(db_path=db_file)
@@ -338,8 +343,11 @@ def test_concurrent_requests_enforce_exact_sqlite_limit() -> None:
         assert outcomes.count(False) == 15
 
 
-def test_shared_state_across_separate_application_instances() -> None:
+def test_shared_state_across_separate_application_instances(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Two separate FastAPI app instances sharing one SQLite file share quota state."""
+    monkeypatch.setattr(rl_mod, "_current_timestamp", lambda: 1_700_000_010.0)
     with tempfile.TemporaryDirectory() as td:
         shared_db = Path(td) / "shared_rl.db"
         saved = _override_settings(
@@ -705,8 +713,11 @@ def test_ipv4_mapped_ipv6_client_and_proxy_normalization() -> None:
     assert extract_client_ip(bad_mapped, trusted) == "unknown"
 
 
-def test_expensive_repository_and_issue_context_routes_enforced() -> None:
+def test_expensive_repository_and_issue_context_routes_enforced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Repo search and issue context classify as ai_expensive (20/60s), not 120."""
+    monkeypatch.setattr(rl_mod, "_current_timestamp", lambda: 1_700_000_010.0)
     expensive_paths = (
         "/api/v1/repositories/search",
         "/api/v1/issues/context",
@@ -775,10 +786,13 @@ def test_expensive_repository_and_issue_context_routes_enforced() -> None:
         _restore_settings(saved)
 
 
-def test_oidc_api_key_fallback_and_actor_identity_separation() -> None:
+def test_oidc_api_key_fallback_and_actor_identity_separation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Valid fallback X-API-Key sets api_key_authenticated without impersonation."""
     from unittest.mock import AsyncMock, patch
 
+    monkeypatch.setattr(rl_mod, "_current_timestamp", lambda: 1_700_000_010.0)
     saved = _override_settings(
         OIDC_ENABLED=True,
         API_KEY_AUTH_ENABLED=True,
@@ -880,7 +894,8 @@ def test_multiprocess_sqlite_cold_init_and_concurrency() -> None:
         "window_seconds=60, identity_mode='actor_or_ip', fail_closed=True); "
         "s = SqliteRateLimitStore(db_path=sys.argv[1]); "
         "print(sum(1 for _ in range(8) "
-        "if s.check_and_increment(p, subject_key='actor:mp').allowed))"
+        "if s.check_and_increment(p, subject_key='actor:mp', "
+        "now=1700000010.0).allowed))"
     )
     with tempfile.TemporaryDirectory() as td:
         db_path = str(Path(td) / "mp_unit.db")
@@ -903,6 +918,7 @@ def test_multiprocess_sqlite_cold_init_and_concurrency() -> None:
 
 def test_full_middleware_pipeline_proxy_trust_and_identity(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise full ASGI middleware pipeline with exact 172.30.10.250/32 trust."""
     import asyncio
@@ -910,6 +926,7 @@ def test_full_middleware_pipeline_proxy_trust_and_identity(
 
     from backend.app.approval.exceptions import IdentityVerificationError
 
+    monkeypatch.setattr(rl_mod, "_current_timestamp", lambda: 1_700_000_010.0)
     db_file = tmp_path / "middleware_proxy_audit.db"
     saved = _override_settings(
         RATE_LIMIT_ENABLED=True,
@@ -1157,4 +1174,65 @@ def test_full_middleware_pipeline_proxy_trust_and_identity(
         asyncio.run(_exercise())
     finally:
         store.reset()
+        _restore_settings(saved)
+
+
+def test_rate_limit_window_boundary_transitions_deterministically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fixed 60s window blocks near boundary and resets deterministically at :00."""
+    clock = {"now": 1_700_000_038.0}
+    monkeypatch.setattr(rl_mod, "_current_timestamp", lambda: clock["now"])
+    reset_rate_limit_store()
+    saved = _override_settings(RATE_LIMIT_EXPENSIVE_MAX=2, RATE_LIMIT_DEFAULT_MAX=50)
+    try:
+        with TestClient(app) as client:
+            r1 = client.post(
+                "/api/v1/repositories/search",
+                json={"repository_path": ".", "query": "main", "limit": 1},
+            )
+            clock["now"] = 1_700_000_039.9
+            r2 = client.post(
+                "/api/v1/repositories/search",
+                json={"repository_path": ".", "query": "main", "limit": 1},
+            )
+            r3 = client.post(
+                "/api/v1/repositories/search",
+                json={"repository_path": ".", "query": "main", "limit": 1},
+            )
+            assert (r1.status_code, r2.status_code, r3.status_code) == (200, 200, 429)
+
+            # Advance across fixed 60s window boundary (1_700_000_040 % 60 == 0)
+            clock["now"] = 1_700_000_040.0
+            r4 = client.post(
+                "/api/v1/repositories/search",
+                json={"repository_path": ".", "query": "main", "limit": 1},
+            )
+            assert r4.status_code == 200
+            assert r4.headers["X-RateLimit-Remaining"] == "1"
+    finally:
+        reset_rate_limit_store()
+        _restore_settings(saved)
+
+
+def test_rate_limit_test_order_independence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Store reset isolates sequential runs across identical fixed windows."""
+    monkeypatch.setattr(rl_mod, "_current_timestamp", lambda: 1_700_000_015.0)
+    saved = _override_settings(
+        RATE_LIMIT_AUTH_LOGIN_MAX=1, RATE_LIMIT_WINDOW_SECONDS=60
+    )
+    try:
+        client = TestClient(_build_isolated_app(store=SqliteRateLimitStore(":memory:")))
+        assert client.get("/api/v1/auth/login").status_code == 200
+        assert client.get("/api/v1/auth/login").status_code == 429
+
+        # Separate store / fresh test sees full quota even at identical timestamp
+        fresh_client = TestClient(
+            _build_isolated_app(store=SqliteRateLimitStore(":memory:"))
+        )
+        assert fresh_client.get("/api/v1/auth/login").status_code == 200
+    finally:
+        reset_rate_limit_store()
         _restore_settings(saved)

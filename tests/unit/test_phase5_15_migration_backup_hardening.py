@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
+import os
 import sqlite3
 import subprocess  # noqa: S404
 import sys
@@ -570,3 +572,308 @@ def test_20_existing_backups_never_deleted_or_overwritten(tmp_path: Path) -> Non
     assert b1.is_file()
     assert _sha256_file(b1) == b1_sha
     assert _sha256_file(Path(f"{b1}.sha256.json")) == b1_mf_sha
+
+
+def test_21_migration_lock_ttl_expiration_while_owner_alive(tmp_path: Path) -> None:
+    """Live lock owner cannot have its lock stolen solely because TTL expires."""
+    from backend.app.approval.exceptions import ApprovalError
+
+    lock_path = tmp_path / "live.db.migration.lock"
+    ready_file = tmp_path / "holder_ready.flag"
+    release_file = tmp_path / "holder_release.flag"
+
+    # Subprocess acquires lock with short 0.05s TTL, kills heartbeat, sleeps alive 1.2s
+    holder_code = f"""
+import json, os, time
+from pathlib import Path
+from backend.app.approval.governance_store import (
+    _MigrationLockGuard,
+    _process_start_token,
+)
+
+lp = Path({str(lock_path)!r})
+guard = _MigrationLockGuard(
+    lock_path=lp,
+    owner_id="live-slow-owner",
+    pid=os.getpid(),
+    pid_start_token=_process_start_token(os.getpid()),
+    lease_ttl_seconds=0.05,
+)
+lp.write_text(json.dumps(guard._build_payload(time.time() - 5.0)), encoding="utf-8")
+Path({str(ready_file)!r}).write_text("held", encoding="utf-8")
+while not Path({str(release_file)!r}).exists():
+    time.sleep(0.02)
+guard.release()
+"""
+    holder = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", holder_code], cwd=REPO_ROOT
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready_file.exists()
+
+        # Competing acquirer sees expired timestamp BUT live owner -> MUST NOT steal!
+        with pytest.raises(ApprovalError, match="Timed out waiting for migration lock"):
+            with gs_mod._cross_process_migration_lock(
+                lock_path, timeout_seconds=0.35, lease_ttl_seconds=10.0
+            ):
+                pass
+        assert json.loads(lock_path.read_text(encoding="utf-8"))["owner_id"] == (
+            "live-slow-owner"
+        )
+    finally:
+        release_file.write_text("done", encoding="utf-8")
+        holder.wait(timeout=10)
+
+
+def test_22_dead_owner_and_pid_reuse_lock_reclamation(tmp_path: Path) -> None:
+    """Dead PID and OS PID-reuse token mismatch locks are reclaimed safely."""
+    lock_path = tmp_path / "stale.db.migration.lock"
+    # Case A: Dead/nonexistent PID
+    lock_path.write_text(
+        json.dumps(
+            {
+                "owner_id": "dead-proc",
+                "pid": 99999999,
+                "pid_start_token": 1,
+                "expires_at": time.time() + 300.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with gs_mod._cross_process_migration_lock(lock_path, timeout_seconds=2.0) as g1:
+        g1.assert_ownership()
+        assert (
+            json.loads(lock_path.read_text(encoding="utf-8"))["owner_id"] == g1.owner_id
+        )
+
+    # Case B: Current live PID present, but mismatched pid_start_token (PID reused)
+    live_token = gs_mod._process_start_token(os.getpid())
+    if live_token is not None:
+        lock_path.write_text(
+            json.dumps(
+                {
+                    "owner_id": "reused-pid-old-owner",
+                    "pid": os.getpid(),
+                    "pid_start_token": int(live_token) ^ 0xABCDEF,
+                    "expires_at": time.time() + 300.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with gs_mod._cross_process_migration_lock(lock_path, timeout_seconds=2.0) as g2:
+            g2.assert_ownership()
+            assert (
+                json.loads(lock_path.read_text(encoding="utf-8"))["owner_id"]
+                == g2.owner_id
+            )
+
+
+def test_23_competing_stale_lock_reclamation(tmp_path: Path) -> None:
+    """Four simultaneous processes racing to reclaim one dead lock stay serialized."""
+    db_file = tmp_path / "race_reclaim.db"
+    _seed_pre_v5_db(db_file)
+    lock_path = tmp_path / "race_reclaim.db.migration.lock"
+    lock_path.write_text(
+        json.dumps(
+            {
+                "owner_id": "dead-initial",
+                "pid": 99999998,
+                "pid_start_token": 1,
+                "expires_at": 1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    go_flag = tmp_path / "race_go.flag"
+    child = f"""
+import time
+from pathlib import Path
+from backend.app.approval.governance_store import SqliteGovernanceStore
+while not Path({str(go_flag)!r}).exists():
+    time.sleep(0.01)
+SqliteGovernanceStore(db_path=Path({str(db_file)!r}))
+"""
+    procs = [
+        subprocess.Popen([sys.executable, "-c", child], cwd=REPO_ROOT)  # noqa: S603
+        for _ in range(4)
+    ]
+    time.sleep(0.15)
+    go_flag.write_text("go", encoding="utf-8")
+    for p in procs:
+        assert p.wait(timeout=30) == 0
+    assert _max_schema_version(db_file) == 5
+    assert len(list(tmp_path.glob("race_reclaim.db.pre-v5.*.bak"))) == 1
+
+
+def test_24_lock_release_ownership_protection_and_loss_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Releasing or losing lock ownership never unlinks another owner or commits DDL."""
+    from backend.app.approval.exceptions import ApprovalError
+
+    lock_path = tmp_path / "owner_guard.db.migration.lock"
+    other_payload = json.dumps({"owner_id": "other-active-owner", "pid": os.getpid()})
+    lock_path.write_text(other_payload, encoding="utf-8")
+
+    # Guard A must NOT remove lock owned by other-active-owner on release
+    guard_a = gs_mod._MigrationLockGuard(
+        lock_path=lock_path,
+        owner_id="owner-a",
+        pid=os.getpid(),
+        pid_start_token=None,
+        lease_ttl_seconds=60.0,
+    )
+    guard_a.release()
+    assert lock_path.is_file()
+    assert json.loads(lock_path.read_text(encoding="utf-8"))["owner_id"] == (
+        "other-active-owner"
+    )
+    with pytest.raises(ApprovalError, match="Lost migration lock ownership"):
+        guard_a.assert_ownership()
+
+    # Corrupt lock file must ALSO prevent unlink by guard_a
+    lock_path.write_text("{corrupt", encoding="utf-8")
+    guard_a.release()
+    assert lock_path.is_file()
+
+    # Simulate losing lock mid-migration inside SqliteGovernanceStore -> aborts DDL
+    db_file = tmp_path / "lost_lock.db"
+    _seed_pre_v5_db(db_file)
+
+    orig_apply = SqliteGovernanceStore._apply_schema_ddl
+
+    def _steal_lock_then_ddl(
+        self: SqliteGovernanceStore, conn: sqlite3.Connection
+    ) -> None:
+        lp = Path(f"{db_file}.migration.lock")
+        lp.write_text(
+            json.dumps({"owner_id": "usurper", "pid": 999999}), encoding="utf-8"
+        )
+        orig_apply(self, conn)
+
+    monkeypatch.setattr(
+        SqliteGovernanceStore, "_apply_schema_ddl", _steal_lock_then_ddl
+    )
+    with pytest.raises(ApprovalError, match="Lost migration lock ownership"):
+        SqliteGovernanceStore(db_path=db_file)
+    assert _max_schema_version(db_file) == 4
+    assert not _table_exists(db_file, "generation_history")
+
+
+def test_25_long_running_backup_lock_heartbeat_renewal(tmp_path: Path) -> None:
+    """Heartbeat thread extends expires_at and keeps lock healthy past initial TTL."""
+    lock_path = tmp_path / "heartbeat.db.migration.lock"
+    with gs_mod._cross_process_migration_lock(
+        lock_path, timeout_seconds=5.0, lease_ttl_seconds=0.15
+    ) as guard:
+        first_exp = float(
+            json.loads(lock_path.read_text(encoding="utf-8"))["expires_at"]
+        )
+        time.sleep(0.25)
+        second = json.loads(lock_path.read_text(encoding="utf-8"))
+        assert float(second["expires_at"]) > first_exp
+        guard.assert_ownership()
+
+
+def test_26_backup_swap_crash_before_backup_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failure before os.replace(tmp_path, dest) leaves zero .bak and blocks v5."""
+    db_file = tmp_path / "crash_before_bak.db"
+    _seed_pre_v5_db(db_file)
+    existing_old = tmp_path / "crash_before_bak.db.pre-v5.20250101T000000Z.bak"
+    backup_sqlite_database(db_file, existing_old, write_manifest=True)
+    # Mutate live DB so existing_old is stale
+    c = sqlite3.connect(str(db_file))
+    c.execute("INSERT INTO legacy_data (id, note) VALUES (2, 'newer')")
+    c.commit()
+    c.close()
+
+    orig_replace = dm_mod.os.replace
+
+    def _boom_before_bak(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        if str(dst).endswith(".bak"):
+            raise OSError("Simulated crash right before backup swap")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(dm_mod.os, "replace", _boom_before_bak)
+    with pytest.raises(OSError, match="Simulated crash right before backup swap"):
+        SqliteGovernanceStore(db_path=db_file)
+
+    assert _max_schema_version(db_file) == 4
+    assert list(tmp_path.glob("crash_before_bak.db.pre-v5.*.bak")) == [existing_old]
+
+    monkeypatch.setattr(dm_mod.os, "replace", orig_replace)
+    SqliteGovernanceStore(db_path=db_file)
+    assert _max_schema_version(db_file) == 5
+    assert len(list(tmp_path.glob("crash_before_bak.db.pre-v5.*.bak"))) == 2
+
+
+def test_27_backup_swap_crash_after_backup_before_manifest_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Crash between .bak and .sha256.json swap fails closed & retries cleanly."""
+    db_file = tmp_path / "crash_mid_pair.db"
+    _seed_pre_v5_db(db_file)
+    orig_replace = dm_mod.os.replace
+
+    def _boom_on_manifest_swap(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        if str(dst).endswith(".sha256.json"):
+            raise OSError("Simulated crash between backup and manifest swap")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(dm_mod.os, "replace", _boom_on_manifest_swap)
+    with pytest.raises(
+        OSError, match="Simulated crash between backup and manifest swap"
+    ):
+        SqliteGovernanceStore(db_path=db_file)
+
+    baks = list(tmp_path.glob("crash_mid_pair.db.pre-v5.*.bak"))
+    assert len(baks) == 1
+    assert _max_schema_version(db_file) == 4
+    with pytest.raises(ValueError, match="Required backup manifest not found"):
+        verify_sqlite_backup(baks[0], require_manifest=True)
+
+    # Clear fault: manifestless half-pair is ignored/preserved; retry writes full pair!
+    monkeypatch.setattr(dm_mod.os, "replace", orig_replace)
+    SqliteGovernanceStore(db_path=db_file)
+    assert _max_schema_version(db_file) == 5
+    all_baks = list(tmp_path.glob("crash_mid_pair.db.pre-v5.*.bak"))
+    assert len(all_baks) == 2
+    fresh = [b for b in all_baks if b != baks[0]][0]
+    assert (
+        verify_sqlite_backup(fresh, expected_source_db=db_file)["integrity_check"]
+        == "ok"
+    )
+
+
+def test_28_backup_temp_cleanup_error_still_surfaces_primary_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Temp unlink OSError inside cleanup still surfaces primary failure cleanly."""
+    db_file = tmp_path / "cleanup_err.db"
+    _seed_pre_v5_db(db_file)
+
+    monkeypatch.setattr(
+        dm_mod,
+        "_inspect_sqlite_file",
+        lambda _p: (_ for _ in ()).throw(RuntimeError("Primary inspect failure")),
+    )
+    orig_unlink = Path.unlink
+
+    def _boom_tmp_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name.endswith(".tmp"):
+            raise PermissionError("Locked temp cleanup")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _boom_tmp_unlink)
+    with pytest.raises(RuntimeError, match="Primary inspect failure"):
+        SqliteGovernanceStore(db_path=db_file)
+    assert _max_schema_version(db_file) == 4

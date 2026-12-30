@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -212,10 +213,13 @@ def backup_sqlite_database(
             os.replace(tmp_path, dest)
             _restrict_file_permissions(dest)
     except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        if tmp_manifest_path is not None and tmp_manifest_path.exists():
-            tmp_manifest_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        if tmp_manifest_path is not None:
+            with contextlib.suppress(OSError):
+                if tmp_manifest_path.exists():
+                    tmp_manifest_path.unlink(missing_ok=True)
         raise
 
     return manifest

@@ -284,6 +284,11 @@ def classify_actor_policy(method: str, raw_path: str) -> RateLimitPolicy | None:
     return None
 
 
+def _current_timestamp() -> float:
+    """Return current Unix epoch seconds (isolated seam for deterministic tests)."""
+    return time.time()
+
+
 def _hash_subject(scope_label: str, raw_subject: str) -> str:
     """Hash rate-limit subjects to avoid storing raw IPs or actor tokens plainly."""
     payload = f"{scope_label}:{raw_subject}".encode()
@@ -389,7 +394,7 @@ class SqliteRateLimitStore:
         now: float | None = None,
     ) -> RateLimitDecision:
         """Atomically increment fixed-window counter and evaluate limit."""
-        ts = time.time() if now is None else float(now)
+        ts = _current_timestamp() if now is None else float(now)
         window = max(1, policy.window_seconds)
         window_start = (int(ts) // window) * window
         reset_at = window_start + window

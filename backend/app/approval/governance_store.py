@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import ctypes.wintypes
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -67,6 +69,7 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 _STILL_ACTIVE_EXIT_CODE = 259
+logger = logging.getLogger(__name__)
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -98,28 +101,250 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
+def _process_start_token(pid: int) -> int | None:
+    """Return OS process creation-time token to distinguish PID reuse."""
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return None
+        kernel32 = windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return None
+        try:
+            c_time = ctypes.wintypes.FILETIME()
+            e_time = ctypes.wintypes.FILETIME()
+            k_time = ctypes.wintypes.FILETIME()
+            u_time = ctypes.wintypes.FILETIME()
+            if (
+                kernel32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(c_time),
+                    ctypes.byref(e_time),
+                    ctypes.byref(k_time),
+                    ctypes.byref(u_time),
+                )
+                == 0
+            ):
+                return None
+            return int((c_time.dwHighDateTime << 32) | c_time.dwLowDateTime)
+        finally:
+            kernel32.CloseHandle(handle)
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="ignore")
+            rparen = raw.rfind(")")
+            if rparen != -1:
+                fields = raw[rparen + 2 :].split()
+                if len(fields) > 19:
+                    return int(fields[19])
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def _read_lock_record(lock_path: Path) -> dict[str, Any] | None:
+    try:
+        raw_text = lock_path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+        return data if isinstance(data, dict) else None
+    except (FileNotFoundError, OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+class _MigrationLockGuard:
+    """Active cross-process migration lease handle with renewal and assertions."""
+
+    def __init__(
+        self,
+        *,
+        lock_path: Path,
+        owner_id: str,
+        pid: int,
+        pid_start_token: int | None,
+        lease_ttl_seconds: float,
+    ) -> None:
+        self.lock_path = lock_path
+        self.owner_id = owner_id
+        self.pid = pid
+        self.pid_start_token = pid_start_token
+        self.lease_ttl_seconds = lease_ttl_seconds
+        self._stop_event = threading.Event()
+        self._io_lock = threading.Lock()
+        self._lost_ownership = False
+
+    def _build_payload(self, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else now
+        return {
+            "owner_id": self.owner_id,
+            "pid": self.pid,
+            "pid_start_token": self.pid_start_token,
+            "acquired_at": ts,
+            "heartbeat_at": ts,
+            "expires_at": ts + self.lease_ttl_seconds,
+        }
+
+    def assert_ownership(self) -> None:
+        """Fail closed if this process no longer owns the migration lock file."""
+        if self._lost_ownership:
+            raise ApprovalError(
+                f"Lost migration lock ownership for '{self.lock_path}'."
+            )
+        info = _read_lock_record(self.lock_path)
+        if info is None or info.get("owner_id") != self.owner_id:
+            self._lost_ownership = True
+            raise ApprovalError(
+                f"Lost migration lock ownership for '{self.lock_path}'."
+            )
+
+    def renew(self) -> bool:
+        """Extend lock TTL atomically if still owned by this instance."""
+        with self._io_lock:
+            if self._stop_event.is_set() or self._lost_ownership:
+                return False
+            info = _read_lock_record(self.lock_path)
+            if info is None or info.get("owner_id") != self.owner_id:
+                self._lost_ownership = True
+                return False
+            now = time.time()
+            payload = dict(info)
+            payload["heartbeat_at"] = now
+            payload["expires_at"] = now + self.lease_ttl_seconds
+            tmp_path = self.lock_path.with_name(
+                f".{self.lock_path.name}.renew.{uuid4().hex[:8]}.tmp"
+            )
+            try:
+                tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+                # Double-check ownership immediately prior to atomic swap.
+                latest = _read_lock_record(self.lock_path)
+                if latest is None or latest.get("owner_id") != self.owner_id:
+                    self._lost_ownership = True
+                    return False
+                os.replace(tmp_path, self.lock_path)
+                return True
+            except OSError:
+                return False
+            finally:
+                with contextlib.suppress(OSError):
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+
+    def start_heartbeat(self) -> threading.Thread:
+        interval = max(0.02, min(5.0, self.lease_ttl_seconds / 3.0))
+
+        def _beat() -> None:
+            while not self._stop_event.wait(interval):
+                if not self.renew():
+                    break
+
+        t = threading.Thread(target=_beat, name=f"af-mig-lock-{self.pid}", daemon=True)
+        t.start()
+        return t
+
+    def release(self) -> None:
+        self._stop_event.set()
+        with self._io_lock:
+            try:
+                info = _read_lock_record(self.lock_path)
+                if info is not None and info.get("owner_id") == self.owner_id:
+                    self.lock_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(
+                    "Unable to unlink migration lock '%s': %s", self.lock_path, exc
+                )
+
+
+def _owner_is_definitely_dead(info: dict[str, Any]) -> bool:
+    """Return True only when the lock holder process exited or PID was reused."""
+    holder_pid = info.get("pid")
+    if not isinstance(holder_pid, int):
+        return False
+    if not _pid_is_alive(holder_pid):
+        return True
+    lock_token = info.get("pid_start_token")
+    if lock_token is not None:
+        live_token = _process_start_token(holder_pid)
+        if live_token is not None and int(live_token) != int(lock_token):
+            return True
+    return False
+
+
+def _try_serialized_stale_reclaim(
+    lock_path: Path,
+    *,
+    expected_stale_owner: str | None,
+    stale_corrupt: bool,
+    new_payload_bytes: bytes,
+) -> bool:
+    """Safely reclaim a confirmed dead/corrupt lock inside a short meta-lock."""
+    reclaim_path = lock_path.with_name(f"{lock_path.name}.reclaim.lock")
+    try:
+        rfd = os.open(str(reclaim_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(rfd, str(os.getpid()).encode("ascii"))
+        finally:
+            os.close(rfd)
+    except FileExistsError:
+        with contextlib.suppress(FileNotFoundError, OSError):
+            if time.time() - reclaim_path.stat().st_mtime > 5.0:
+                reclaim_path.unlink(missing_ok=True)
+        return False
+
+    try:
+        current = _read_lock_record(lock_path)
+        if current is None:
+            if not stale_corrupt and lock_path.exists():
+                return False
+            if lock_path.exists():
+                lock_path.unlink(missing_ok=True)
+        else:
+            if current.get("owner_id") != expected_stale_owner:
+                return False
+            if not _owner_is_definitely_dead(current):
+                return False
+            lock_path.unlink(missing_ok=True)
+
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, new_payload_bytes)
+            with contextlib.suppress(OSError):
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
+    except (FileExistsError, OSError):
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            reclaim_path.unlink(missing_ok=True)
+
+
 @contextmanager
 def _cross_process_migration_lock(
     lock_path: Path,
     *,
     timeout_seconds: float = 60.0,
     lease_ttl_seconds: float = 120.0,
-) -> Iterator[None]:
+) -> Iterator[_MigrationLockGuard]:
     """Serialize database initialization/migrations across independent OS processes."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    owner_id = f"{os.getpid()}-{uuid4().hex}"
+    pid = os.getpid()
+    pid_start_token = _process_start_token(pid)
+    owner_id = f"{pid}-{uuid4().hex}"
+    guard = _MigrationLockGuard(
+        lock_path=lock_path,
+        owner_id=owner_id,
+        pid=pid,
+        pid_start_token=pid_start_token,
+        lease_ttl_seconds=lease_ttl_seconds,
+    )
     deadline = time.monotonic() + timeout_seconds
 
     while True:
-        now = time.time()
-        payload = json.dumps(
-            {
-                "owner_id": owner_id,
-                "pid": os.getpid(),
-                "acquired_at": now,
-                "expires_at": now + lease_ttl_seconds,
-            }
-        ).encode("utf-8")
+        payload_bytes = json.dumps(guard._build_payload()).encode("utf-8")
         try:
             fd = os.open(
                 str(lock_path),
@@ -127,34 +352,35 @@ def _cross_process_migration_lock(
                 0o600,
             )
             try:
-                os.write(fd, payload)
+                os.write(fd, payload_bytes)
                 with contextlib.suppress(OSError):
                     os.fsync(fd)
             finally:
                 os.close(fd)
             break
         except FileExistsError:
-            should_reclaim = False
-            try:
-                raw_text = lock_path.read_text(encoding="utf-8")
-                info = json.loads(raw_text)
-                expires_at = float(info.get("expires_at", 0.0))
-                holder_pid = info.get("pid")
-                if expires_at <= time.time():
-                    should_reclaim = True
-                elif isinstance(holder_pid, int) and not _pid_is_alive(holder_pid):
-                    should_reclaim = True
-            except FileNotFoundError:
-                continue
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                with contextlib.suppress(FileNotFoundError):
+            info = _read_lock_record(lock_path)
+            reclaimed = False
+            if info is not None:
+                if _owner_is_definitely_dead(info):
+                    reclaimed = _try_serialized_stale_reclaim(
+                        lock_path,
+                        expected_stale_owner=str(info.get("owner_id")),
+                        stale_corrupt=False,
+                        new_payload_bytes=payload_bytes,
+                    )
+            else:
+                with contextlib.suppress(FileNotFoundError, OSError):
                     if time.time() - lock_path.stat().st_mtime > 2.0:
-                        should_reclaim = True
+                        reclaimed = _try_serialized_stale_reclaim(
+                            lock_path,
+                            expected_stale_owner=None,
+                            stale_corrupt=True,
+                            new_payload_bytes=payload_bytes,
+                        )
 
-            if should_reclaim:
-                with contextlib.suppress(OSError):
-                    lock_path.unlink(missing_ok=True)
-                continue
+            if reclaimed:
+                break
 
             if time.monotonic() >= deadline:
                 raise ApprovalError(
@@ -162,16 +388,12 @@ def _cross_process_migration_lock(
                 ) from None
             time.sleep(0.025)
 
+    hb_thread = guard.start_heartbeat()
     try:
-        yield
+        yield guard
     finally:
-        try:
-            existing = json.loads(lock_path.read_text(encoding="utf-8"))
-            if existing.get("owner_id") == owner_id:
-                lock_path.unlink(missing_ok=True)
-        except Exception:
-            with contextlib.suppress(OSError):
-                lock_path.unlink(missing_ok=True)
+        guard.release()
+        hb_thread.join(timeout=1.0)
 
 
 class ReleaseReservationStatus(StrEnum):
@@ -237,10 +459,10 @@ class SqliteGovernanceStore:
             db_path_obj = Path(self._db_target)
             db_path_obj.parent.mkdir(parents=True, exist_ok=True)
             lock_file = Path(f"{db_path_obj}.migration.lock")
-            with _cross_process_migration_lock(lock_file):
+            with _cross_process_migration_lock(lock_file) as lock_guard:
                 conn = self._connect()
                 try:
-                    self._init_schema(conn)
+                    self._init_schema(conn, lock_guard=lock_guard)
                 finally:
                     conn.close()
         else:
@@ -342,15 +564,26 @@ class SqliteGovernanceStore:
         )
         return backup_path
 
-    def _init_schema(self, conn: sqlite3.Connection) -> None:
+    def _init_schema(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        lock_guard: _MigrationLockGuard | None = None,
+    ) -> None:
         with self._lock:
             conn.execute("PRAGMA foreign_keys=ON")
             if conn.in_transaction:
                 conn.commit()
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if lock_guard is not None:
+                    lock_guard.assert_ownership()
                 self._ensure_v5_pre_upgrade_backup(conn)
+                if lock_guard is not None:
+                    lock_guard.assert_ownership()
                 self._apply_schema_ddl(conn)
+                if lock_guard is not None:
+                    lock_guard.assert_ownership()
                 conn.commit()
             except Exception:
                 if conn.in_transaction:
