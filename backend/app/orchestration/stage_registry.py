@@ -3,6 +3,9 @@
 from backend.app.approval.artifact_vault import SqliteArtifactVault
 from backend.app.approval.governance_store import SqliteGovernanceStore
 from backend.app.approval.service import ApprovalService
+from backend.app.debugging.service import DebuggingService
+from backend.app.execution.service import ExecutionService
+from backend.app.generation.service import GenerationService
 from backend.app.orchestration.adapters import (
     AutomaticRepairAdapter,
     CodeGenerationAdapter,
@@ -21,6 +24,7 @@ from backend.app.orchestration.stages import (
     WorkflowStageAdapter,
 )
 from backend.app.orchestration.states import StageType
+from backend.app.review.service import ReviewService
 
 
 class StageRegistry:
@@ -147,6 +151,22 @@ def create_default_stage_registry(
         artifact_vault=vault,
         governance_store=gov_store,
     )
+    shared_generation = GenerationService(governance_store=gov_store)
+    shared_execution = ExecutionService(
+        generation_service=shared_generation,
+        governance_store=gov_store,
+    )
+    shared_debugging = DebuggingService(
+        execution_service=shared_execution,
+        generation_service=shared_generation,
+        governance_store=gov_store,
+    )
+    shared_review = ReviewService(
+        generation_service=shared_generation,
+        execution_service=shared_execution,
+        debugging_service=shared_debugging,
+        governance_store=gov_store,
+    )
     registry = StageRegistry()
 
     # Stage 1: Repository Analysis
@@ -202,7 +222,7 @@ def create_default_stage_registry(
             timeout_seconds=600,
             retry_policy=RetryPolicy(max_attempts=2),
         ),
-        CodeGenerationAdapter(artifact_vault=vault),
+        CodeGenerationAdapter(service=shared_generation, artifact_vault=vault),
     )
 
     # Stage 5: Execution Verification
@@ -216,7 +236,7 @@ def create_default_stage_registry(
             timeout_seconds=600,
             retry_policy=RetryPolicy(max_attempts=1),
         ),
-        ExecutionVerificationAdapter(),
+        ExecutionVerificationAdapter(service=shared_execution),
     )
 
     # Stage 6: Automatic Repair
@@ -230,7 +250,7 @@ def create_default_stage_registry(
             timeout_seconds=900,
             retry_policy=RetryPolicy(max_attempts=1),
         ),
-        AutomaticRepairAdapter(artifact_vault=vault),
+        AutomaticRepairAdapter(service=shared_debugging, artifact_vault=vault),
     )
 
     # Stage 7: Code Review
@@ -244,7 +264,7 @@ def create_default_stage_registry(
             timeout_seconds=300,
             retry_policy=RetryPolicy(max_attempts=2),
         ),
-        CodeReviewAdapter(),
+        CodeReviewAdapter(service=shared_review),
     )
 
     # Stage 8: Human Approval

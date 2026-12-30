@@ -237,7 +237,7 @@ async def get_dashboard_summary(
 
     # Filter recent executions strictly by READ ACL (omitting host workspace paths)
     store = get_ownership_store()
-    raw_execs = execution_routes.execution_service.list_reports()
+    raw_execs = execution_routes.execution_service.list_reports(governance_store=store)
     auth_execs: list[tuple[str, Any]] = []
     for rep in raw_execs:
         repo_ref = execution_routes.execution_service.get_execution_repository(

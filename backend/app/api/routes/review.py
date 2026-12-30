@@ -46,10 +46,9 @@ def _can_read_review_report(actor: Any, review_id: str) -> bool:
 
 
 def _enforce_review_read_access(actor: Any, review_id: str) -> ReviewReport:
-    report = review_service.get_review(review_id)
-    repos = review_service.get_review_repositories(
-        review_id, governance_store=get_ownership_store()
-    )
+    store = get_ownership_store()
+    report = review_service.get_review(review_id, governance_store=store)
+    repos = review_service.get_review_repositories(review_id, governance_store=store)
     if report is None:
         enforce_hidden_resource_read(
             actor,
@@ -171,7 +170,7 @@ async def create_review(
 async def list_reviews(request: Request) -> list[ReviewReport]:
     """Retrieve stored review reports authorized for the actor."""
     actor = await resolve_optional_route_actor(request)
-    reports = review_service.list_reviews()
+    reports = review_service.list_reviews(governance_store=get_ownership_store())
     if actor is None:
         return reports
     return [r for r in reports if _can_read_review_report(actor, r.review_id)]

@@ -87,10 +87,10 @@ async def create_execution(
 async def list_execution_reports(request: Request) -> list[VerificationReport]:
     """Retrieve stored verification reports authorized for the actor."""
     actor = await resolve_optional_route_actor(request)
-    reports = execution_service.list_reports()
+    store = get_ownership_store()
+    reports = execution_service.list_reports(governance_store=store)
     if actor is None:
         return reports
-    store = get_ownership_store()
     return [
         rep
         for rep in reports
@@ -114,7 +114,7 @@ async def list_execution_summaries(request: Request) -> list[SafeExecutionSummar
     actor = await resolve_optional_route_actor(request, require_actor=True)
     store = get_ownership_store()
     summaries: list[SafeExecutionSummary] = []
-    for rep in execution_service.list_reports():
+    for rep in execution_service.list_reports(governance_store=store):
         repo_ref = execution_service.get_execution_repository(
             rep.execution_id, governance_store=store
         )
@@ -153,8 +153,8 @@ async def get_execution_report(
 ) -> VerificationReport:
     """Retrieve full verification report for an execution run."""
     actor = await resolve_optional_route_actor(request)
-    report = execution_service.get_report(execution_id)
     store = get_ownership_store()
+    report = execution_service.get_report(execution_id, governance_store=store)
     repo_ref = execution_service.get_execution_repository(
         execution_id, governance_store=store
     )

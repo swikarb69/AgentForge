@@ -7,6 +7,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from backend.app.core.service_history import (
+    list_through_durable_records,
+    read_through_durable_record,
+    resolve_service_history_store,
+)
 from backend.app.execution.models import VerificationReport
 from backend.app.generation.models import GenerationResult
 from backend.app.planning.models import ImplementationPlan
@@ -172,6 +177,7 @@ class ReviewService:
         execution_service: Any | None = None,
         debugging_service: Any | None = None,
         governance_store: Any | None = None,
+        db_path: str | Path | None = None,
     ) -> None:
         self.static_analyzer = static_analyzer or DeterministicStaticAnalyzer()
         self.security_analyzer = security_analyzer or SecurityAnalyzer()
@@ -185,11 +191,38 @@ class ReviewService:
         self.execution_service = execution_service
         self.debugging_service = debugging_service
         self.governance_store = governance_store
+        self._default_db_path = db_path
         self._reviews: dict[str, ReviewReport] = {}
         self._repos_by_review_id: dict[str, list[str]] = {}
+        self._persisted_ids: set[str] = set()
+        self._deleted_ids: set[str] = set()
 
-    def get_review(self, review_id: str) -> ReviewReport | None:
-        """Retrieve stored review report by ID."""
+    def _resolve_store(self, governance_store: Any | None = None) -> Any | None:
+        """Resolve explicit, configured, or environment-default SQLite store."""
+        active, updated = resolve_service_history_store(
+            explicit_store=governance_store,
+            configured_store=self.governance_store,
+            db_path=self._default_db_path,
+        )
+        self.governance_store = updated
+        return active
+
+    def get_review(
+        self,
+        review_id: str,
+        *,
+        governance_store: Any | None = None,
+    ) -> ReviewReport | None:
+        """Retrieve stored review report authoritatively."""
+        active_store = self._resolve_store(governance_store)
+        if active_store is not None and hasattr(active_store, "get_review_report"):
+            return read_through_durable_record(
+                review_id,
+                cache=self._reviews,
+                persisted_ids=self._persisted_ids,
+                deleted_ids=self._deleted_ids,
+                db_getter=active_store.get_review_report,
+            )
         return self._reviews.get(review_id)
 
     def get_review_repositories(
@@ -200,21 +233,75 @@ class ReviewService:
     ) -> list[str]:
         """Return associated repository identifiers for a stored review."""
         repos = list(self._repos_by_review_id.get(review_id, []))
-        active_store = governance_store or self.governance_store
-        if not repos and active_store is not None:
+        active_store = self._resolve_store(governance_store)
+        if active_store is not None and hasattr(active_store, "get_resource_ownership"):
             owned = active_store.get_resource_ownership("review", review_id)
             if owned is not None:
-                repos.append(str(owned[0]))
+                if str(owned[0]) not in repos:
+                    repos.append(str(owned[0]))
                 if owned[1] and str(owned[1]) not in repos:
                     repos.append(str(owned[1]))
-        report = self._reviews.get(review_id)
+        report = self.get_review(review_id, governance_store=active_store)
         if report is not None and report.repository_path not in repos:
             repos.append(report.repository_path)
         return repos
 
-    def list_reviews(self) -> list[ReviewReport]:
-        """List all stored review reports."""
-        return list(self._reviews.values())
+    def list_reviews(
+        self,
+        *,
+        repository_id: str | None = None,
+        governance_store: Any | None = None,
+    ) -> list[ReviewReport]:
+        """List stored review reports authoritatively."""
+        active_store = self._resolve_store(governance_store)
+        if active_store is not None and hasattr(active_store, "list_review_reports"):
+            return list_through_durable_records(
+                cache=self._reviews,
+                persisted_ids=self._persisted_ids,
+                deleted_ids=self._deleted_ids,
+                db_lister=lambda: active_store.list_review_reports(
+                    repository_id=repository_id
+                ),
+                key_fn=lambda item: item.review_id,
+                mem_filter_fn=(
+                    None
+                    if repository_id is None
+                    else (
+                        lambda item: (
+                            item.repository_path == repository_id
+                            or repository_id
+                            in self._repos_by_review_id.get(item.review_id, [])
+                        )
+                    )
+                ),
+                evict_stale=repository_id is None,
+            )
+        items = list(self._reviews.values())
+        if repository_id is not None:
+            return [
+                r
+                for r in items
+                if r.repository_path == repository_id
+                or repository_id in self._repos_by_review_id.get(r.review_id, [])
+            ]
+        return items
+
+    def delete_review(
+        self,
+        review_id: str,
+        *,
+        governance_store: Any | None = None,
+    ) -> bool:
+        """Delete a stored review report record."""
+        existed_in_mem = review_id in self._reviews
+        self._reviews.pop(review_id, None)
+        self._repos_by_review_id.pop(review_id, None)
+        self._persisted_ids.discard(review_id)
+        self._deleted_ids.add(review_id)
+        active_store = self._resolve_store(governance_store)
+        if active_store is not None and hasattr(active_store, "delete_review_report"):
+            return bool(active_store.delete_review_report(review_id))
+        return existed_in_mem
 
     def scan_repository_files(
         self,
@@ -271,8 +358,10 @@ class ReviewService:
         if sec_repo:
             recorded_repos.append(sec_repo)
         self._repos_by_review_id[request.review_id] = recorded_repos
-        active_store = governance_store or self.governance_store
-        if active_store is not None:
+        active_store = self._resolve_store(governance_store)
+        if active_store is not None and hasattr(
+            active_store, "record_resource_ownership"
+        ):
             active_store.record_resource_ownership(
                 resource_type="review",
                 resource_id=request.review_id,
@@ -309,11 +398,19 @@ class ReviewService:
             )
             review_files.update(diff_files)
 
-        # 2. Check DebuggingService for repair patch
-        if not review_files and request.repair_id and self.debugging_service:
-            rep = getattr(self.debugging_service, "get_repair", lambda _: None)(
-                request.repair_id
-            )
+        # 2. Check DebuggingService or durable store for repair patch
+        if not review_files and request.repair_id:
+            rep = None
+            if self.debugging_service:
+                rep = getattr(self.debugging_service, "get_repair", lambda *_: None)(
+                    request.repair_id
+                )
+            if (
+                rep is None
+                and active_store is not None
+                and hasattr(active_store, "get_repair_result")
+            ):
+                rep = active_store.get_repair_result(request.repair_id)
             if rep:
                 repair_result = repair_result or rep
                 rep_patch = getattr(rep, "final_patch", None) or getattr(
@@ -325,14 +422,32 @@ class ReviewService:
                     )
                     review_files.update(diff_files)
 
-        # 3. Fallback to GenerationService if no repair or direct patch provided
-        if not review_files and request.generation_id and self.generation_service:
-            gen_result = getattr(
-                self.generation_service, "get_generation", lambda _: None
-            )(request.generation_id)
+        # 3. Fallback to GenerationService or durable store if no repair patch
+        if not review_files and request.generation_id:
+            gen_result = None
+            if self.generation_service:
+                gen_result = getattr(
+                    self.generation_service, "get_generation", lambda *_: None
+                )(request.generation_id)
+            if (
+                gen_result is None
+                and active_store is not None
+                and hasattr(active_store, "get_generation_result")
+            ):
+                gen_result = active_store.get_generation_result(request.generation_id)
             if isinstance(gen_result, GenerationResult):
                 for ch in gen_result.changes:
                     review_files[ch.path] = ch.content
+
+        if (
+            verification_report is None
+            and request.execution_id
+            and active_store is not None
+            and hasattr(active_store, "get_verification_report")
+        ):
+            verification_report = active_store.get_verification_report(
+                request.execution_id
+            )
 
         # If full repository scope or no patch files found, read repository
         if not review_files or request.review_scope == ReviewScope.FULL_REPOSITORY:
@@ -425,6 +540,24 @@ class ReviewService:
             analyzers_run=analyzers_run,
         )
 
+        if active_store is not None:
+            if hasattr(active_store, "save_review_report"):
+                active_store.save_review_report(
+                    report,
+                    repository_id=str(repo_path),
+                    secondary_repo_id=sec_repo,
+                    owner_actor_id=owner_actor_id,
+                )
+                self._persisted_ids.add(report.review_id)
+                self._deleted_ids.discard(report.review_id)
+            elif hasattr(active_store, "record_resource_ownership"):
+                active_store.record_resource_ownership(
+                    resource_type="review",
+                    resource_id=request.review_id,
+                    repository_ref=str(repo_path),
+                    secondary_repo_ref=sec_repo,
+                    owner_actor_id=owner_actor_id,
+                )
         self._reviews[request.review_id] = report
         return report
 

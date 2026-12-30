@@ -11,11 +11,12 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
 from backend.app.approval.artifact_vault import (
@@ -29,9 +30,32 @@ from backend.app.approval.exceptions import (
 )
 from backend.app.approval.models import ApprovalRequest
 from backend.app.approval.release_models import ReleaseExecutionRecord
+from backend.app.core.service_history import (
+    delete_execution_sync,
+    delete_generation_sync,
+    delete_repair_sync,
+    delete_review_sync,
+    get_execution_sync,
+    get_generation_sync,
+    get_repair_attempts_sync,
+    get_repair_sync,
+    get_review_sync,
+    init_service_history_schema,
+    list_executions_sync,
+    list_generations_sync,
+    list_repairs_sync,
+    list_reviews_sync,
+    prune_histories_sync,
+    save_execution_sync,
+    save_generation_sync,
+    save_repair_sync,
+    save_review_sync,
+)
 
 if TYPE_CHECKING:
     from backend.app.approval.audit import AuditEventRecord
+
+_T = TypeVar("_T")
 
 
 class ReleaseReservationStatus(StrEnum):
@@ -312,6 +336,7 @@ class SqliteGovernanceStore:
                 """,
                 (datetime.now(UTC).isoformat(),),
             )
+            init_service_history_schema(conn)
             conn.commit()
 
     # ------------------------------------------------------------------
@@ -1069,3 +1094,211 @@ class SqliteGovernanceStore:
             else None
         )
         return str(row["repository_ref"]), sec
+
+    # ------------------------------------------------------------------
+    # Durable generation, execution, debugging, and review histories
+    # ------------------------------------------------------------------
+
+    def _run_with_conn(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
+        """Execute a database operation under the store lock and manage connection."""
+        conn = self._connect()
+        try:
+            with self._lock:
+                return fn(conn)
+        finally:
+            if not self._is_memory:
+                conn.close()
+
+    def save_generation_result(
+        self,
+        result: Any,
+        *,
+        repository_id: str,
+        owner_actor_id: str | None = None,
+        expected_version: int | None = None,
+    ) -> int:
+        """Persist or update a GenerationResult record atomically."""
+        return self._run_with_conn(
+            lambda conn: save_generation_sync(
+                conn,
+                result,
+                repository_id=repository_id,
+                owner_actor_id=owner_actor_id,
+                expected_version=expected_version,
+            )
+        )
+
+    def get_generation_result(self, generation_id: str) -> Any | None:
+        """Load durable GenerationResult by ID or return None if absent."""
+        item = self._run_with_conn(
+            lambda conn: get_generation_sync(conn, generation_id)
+        )
+        return item[0] if item is not None else None
+
+    def list_generation_results(
+        self,
+        *,
+        repository_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[Any]:
+        """List persisted GenerationResult records ordered newest first."""
+        items = self._run_with_conn(
+            lambda conn: list_generations_sync(
+                conn, repository_id=repository_id, limit=limit, offset=offset
+            )
+        )
+        return [item[0] for item in items]
+
+    def delete_generation_result(self, generation_id: str) -> bool:
+        """Delete a persisted GenerationResult record by ID."""
+        return self._run_with_conn(
+            lambda conn: delete_generation_sync(conn, generation_id)
+        )
+
+    def save_verification_report(
+        self,
+        report: Any,
+        *,
+        repository_id: str,
+        generation_id: str | None = None,
+        owner_actor_id: str | None = None,
+        expected_version: int | None = None,
+    ) -> int:
+        """Persist or update a VerificationReport record atomically."""
+        return self._run_with_conn(
+            lambda conn: save_execution_sync(
+                conn,
+                report,
+                repository_id=repository_id,
+                generation_id=generation_id,
+                owner_actor_id=owner_actor_id,
+                expected_version=expected_version,
+            )
+        )
+
+    def get_verification_report(self, execution_id: str) -> Any | None:
+        """Load durable VerificationReport by execution ID or return None."""
+        item = self._run_with_conn(lambda conn: get_execution_sync(conn, execution_id))
+        return item[0] if item is not None else None
+
+    def list_verification_reports(
+        self,
+        *,
+        repository_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[Any]:
+        """List persisted VerificationReport records ordered newest first."""
+        items = self._run_with_conn(
+            lambda conn: list_executions_sync(
+                conn, repository_id=repository_id, limit=limit, offset=offset
+            )
+        )
+        return [item[0] for item in items]
+
+    def delete_verification_report(self, execution_id: str) -> bool:
+        """Delete a persisted VerificationReport record by execution ID."""
+        return self._run_with_conn(
+            lambda conn: delete_execution_sync(conn, execution_id)
+        )
+
+    def save_repair_result(
+        self,
+        result: Any,
+        *,
+        repository_id: str,
+        owner_actor_id: str | None = None,
+        expected_version: int | None = None,
+    ) -> int:
+        """Persist or update a RepairResult and its attempt rows atomically."""
+        return self._run_with_conn(
+            lambda conn: save_repair_sync(
+                conn,
+                result,
+                repository_id=repository_id,
+                owner_actor_id=owner_actor_id,
+                expected_version=expected_version,
+            )
+        )
+
+    def get_repair_result(self, repair_id: str) -> Any | None:
+        """Load durable RepairResult by repair ID or return None."""
+        item = self._run_with_conn(lambda conn: get_repair_sync(conn, repair_id))
+        return item[0] if item is not None else None
+
+    def get_repair_attempts(self, repair_id: str) -> list[Any] | None:
+        """Load durable RepairAttempt list for a repair ID or return None."""
+        return self._run_with_conn(
+            lambda conn: get_repair_attempts_sync(conn, repair_id)
+        )
+
+    def list_repair_results(
+        self,
+        *,
+        repository_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[Any]:
+        """List persisted RepairResult records ordered newest first."""
+        items = self._run_with_conn(
+            lambda conn: list_repairs_sync(
+                conn, repository_id=repository_id, limit=limit, offset=offset
+            )
+        )
+        return [item[0] for item in items]
+
+    def delete_repair_result(self, repair_id: str) -> bool:
+        """Delete a persisted RepairResult record (cascading attempts)."""
+        return self._run_with_conn(lambda conn: delete_repair_sync(conn, repair_id))
+
+    def save_review_report(
+        self,
+        report: Any,
+        *,
+        repository_id: str,
+        secondary_repo_id: str | None = None,
+        owner_actor_id: str | None = None,
+        expected_version: int | None = None,
+    ) -> int:
+        """Persist or update a ReviewReport record atomically."""
+        return self._run_with_conn(
+            lambda conn: save_review_sync(
+                conn,
+                report,
+                repository_id=repository_id,
+                secondary_repo_id=secondary_repo_id,
+                owner_actor_id=owner_actor_id,
+                expected_version=expected_version,
+            )
+        )
+
+    def get_review_report(self, review_id: str) -> Any | None:
+        """Load durable ReviewReport by ID or return None."""
+        item = self._run_with_conn(lambda conn: get_review_sync(conn, review_id))
+        return item[0] if item is not None else None
+
+    def list_review_reports(
+        self,
+        *,
+        repository_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[Any]:
+        """List persisted ReviewReport records ordered newest first."""
+        items = self._run_with_conn(
+            lambda conn: list_reviews_sync(
+                conn, repository_id=repository_id, limit=limit, offset=offset
+            )
+        )
+        return [item[0] for item in items]
+
+    def delete_review_report(self, review_id: str) -> bool:
+        """Delete a persisted ReviewReport record by ID."""
+        return self._run_with_conn(lambda conn: delete_review_sync(conn, review_id))
+
+    def prune_service_histories(self, *, older_than_iso: str) -> dict[str, int]:
+        """Prune service history records older than older_than_iso atomically."""
+        return self._run_with_conn(
+            lambda conn: prune_histories_sync(conn, older_than_iso=older_than_iso)
+        )

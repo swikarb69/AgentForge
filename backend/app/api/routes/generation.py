@@ -67,8 +67,8 @@ async def get_generation(
 ) -> GenerationResult:
     """Retrieve full generation result, validation status, and changes."""
     actor = await resolve_optional_route_actor(request)
-    result = generation_service.get_generation(generation_id)
     store = get_ownership_store()
+    result = generation_service.get_generation(generation_id, governance_store=store)
     repo_ref = generation_service.get_generation_repository(
         generation_id, governance_store=store
     )
@@ -96,8 +96,8 @@ async def get_generation_patch(
 ) -> Response:
     """Retrieve raw unified diff patch text for the specified generation ID."""
     actor = await resolve_optional_route_actor(request)
-    result = generation_service.get_generation(generation_id)
     store = get_ownership_store()
+    result = generation_service.get_generation(generation_id, governance_store=store)
     repo_ref = generation_service.get_generation_repository(
         generation_id, governance_store=store
     )

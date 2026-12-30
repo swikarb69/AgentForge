@@ -94,7 +94,8 @@ async def create_repair_session(
 async def list_repairs(request: Request) -> list[RepairResult]:
     """Retrieve stored repair session results authorized for the actor."""
     actor = await resolve_optional_route_actor(request)
-    repairs = debugging_service.list_repairs()
+    store = get_ownership_store()
+    repairs = debugging_service.list_repairs(governance_store=store)
     if actor is None:
         return repairs
     return [r for r in repairs if can_read_route_repo(actor, r.repository_path)]
@@ -109,8 +110,8 @@ async def list_repairs(request: Request) -> list[RepairResult]:
 async def get_repair(repair_id: str, request: Request) -> RepairResult:
     """Retrieve complete repair session result, verdict, and current state."""
     actor = await resolve_optional_route_actor(request)
-    repair = debugging_service.get_repair(repair_id)
     store = get_ownership_store()
+    repair = debugging_service.get_repair(repair_id, governance_store=store)
     repo_ref = debugging_service.get_repair_repository(
         repair_id, governance_store=store
     )
@@ -139,8 +140,8 @@ async def get_repair_history(
 ) -> list[RepairAttempt]:
     """Retrieve chronological attempts and state transitions for a repair session."""
     actor = await resolve_optional_route_actor(request)
-    repair = debugging_service.get_repair(repair_id)
     store = get_ownership_store()
+    repair = debugging_service.get_repair(repair_id, governance_store=store)
     repo_ref = debugging_service.get_repair_repository(
         repair_id, governance_store=store
     )
@@ -149,7 +150,7 @@ async def get_repair_history(
         repo_ref if (repair is not None or repo_ref is not None) else None,
         not_found_detail=f"Repair session '{repair_id}' not found.",
     )
-    history = debugging_service.get_repair_history(repair_id)
+    history = debugging_service.get_repair_history(repair_id, governance_store=store)
     if history is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
