@@ -18,7 +18,7 @@
    - Provision canonical HTTPS DNS record (e.g., `agentforge.example.com`) resolving to the production TLS edge host/load balancer (`agentforge-tls-proxy`).
    - Provision distinct HTTPS DNS record for Keycloak (e.g., `sso.example.com`) reachable both by user browsers and internally/over TLS by `agentforge-app`.
 2. **Trusted TLS Certificates:**
-   - Provision CA-signed or ACME leaf certificate (`tls.crt` containing full certificate chain) and private key (`tls.key`) stored outside the Git repository with `0600` permissions (or root-owned / container-readable `101:101` read-only mounts).
+   - Provision CA-signed or ACME leaf certificate (`tls.crt` containing full certificate chain, mode `0644`, owner `root:101`) and private key (`tls.key`, mode `0640`, owner `root:101`) stored outside the Git repository so non-root UID `101` in `agentforge-tls-proxy` can read `:ro` mounts cleanly.
    - If the external Keycloak IdP uses a private/enterprise CA, prepare a combined PEM CA bundle and set `SSL_CERT_FILE` mounted `:ro` inside `agentforge`.
 3. **External / Managed Keycloak 26.x:**
    - Deploy or allocate a hardened PostgreSQL-backed Keycloak `26.1.4+` cluster over HTTPS (`sslRequired="all"`). Do **not** run `start-dev` or plain HTTP issuers in production.
@@ -85,15 +85,18 @@ Verify `*_FILE` paths exist, are regular files (never directories), and are non-
 ## D. TLS & Nginx Reverse Proxy
 
 1. Mount verified `tls.crt` (`/etc/nginx/tls/tls.crt:ro`) and `tls.key` (`/etc/nginx/tls/tls.key:ro`) on `tls-proxy` using [`deploy/nginx/agentforge-tls.conf.template`](../deploy/nginx/agentforge-tls.conf.template) and [`deploy/nginx/security-headers-tls.conf`](../deploy/nginx/security-headers-tls.conf).
-2. Set `NGINX_SERVER_NAME=agentforge.example.com`, `APP_PUBLIC_BASE_URL=https://agentforge.example.com`, `OIDC_ISSUER_URL=https://sso.example.com/realms/agentforge`, and `CORS_ORIGINS=["https://agentforge.example.com"]`.
+2. Set `NGINX_SERVER_NAME=agentforge.example.com`, `APP_PUBLIC_BASE_URL=https://agentforge.example.com`, `OIDC_ISSUER_URL=https://sso.example.com/realms/agentforge`, `CORS_ORIGINS=["https://agentforge.example.com"]`, `RATE_LIMIT_ENABLED=true`, `RATE_LIMIT_FAIL_CLOSED=true`, and `RATE_LIMIT_TRUSTED_PROXIES=["172.30.10.250/32"]` (matching `TLS_PROXY_INTERNAL_IP`).
 3. Confirm Nginx enforces:
    - `TLSv1.2` + `TLSv1.3` only, strong AEAD ciphers, `ssl_session_tickets off`, `server_tokens off`
    - `client_max_body_size 2m` matching backend `MAX_REQUEST_BODY_BYTES=2097152`
-   - `X-Forwarded-Proto https` injected toward internal `frontend:8080`
+   - Edge `limit_req_zone` zones (`agentforge_auth_edge` `30r/m`, `agentforge_api_edge` `180r/m`) and `X-Forwarded-For $remote_addr` anti-spoofing headers
+   - `X-Forwarded-Proto https` injected toward `agentforge:8000` (`/api/*`) and `frontend:8080` (`/`)
    - Canonical security headers + `Strict-Transport-Security: max-age=31536000; includeSubDomains` emitted once per response via `proxy_hide_header`
-4. Validate rendered template syntax pre-cutover using the pinned Nginx image:
+4. Validate rendered template syntax pre-cutover using the pinned Nginx image (non-root UID `101` requires writable `/run` and `/var/cache/nginx` tmpfs mounts):
    ```bash
    docker run --rm --user 101:101 \
+     --tmpfs /run:uid=101,gid=101 \
+     --tmpfs /var/cache/nginx:uid=101,gid=101 \
      -v /secure/path/default.conf:/etc/nginx/conf.d/default.conf:ro \
      -v "$(pwd)/deploy/nginx/security-headers-tls.conf:/etc/nginx/snippets/security-headers-tls.conf:ro" \
      -v /secure/path/tls.crt:/etc/nginx/tls/tls.crt:ro \
@@ -101,7 +104,7 @@ Verify `*_FILE` paths exist, are regular files (never directories), and are non-
      nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10 \
      nginx -t
    ```
-5. Automate certificate renewal hooks to swap files atomically and reload `tls-proxy` cleanly (`docker exec agentforge-tls-proxy nginx -s reload`).
+5. Automate certificate renewal hooks to swap files atomically and recreate `tls-proxy` so single-file bind mounts pick up the updated host inode cleanly (`docker compose -f docker-compose.prod.yml -f /etc/agentforge/docker-compose.secrets.yml up -d --force-recreate --no-deps tls-proxy`, followed by `docker exec agentforge-tls-proxy nginx -t`). Do **not** rely on `nginx -s reload` across replaced single-file bind mounts.
 
 ---
 
@@ -123,8 +126,8 @@ Verify `*_FILE` paths exist, are regular files (never directories), and are non-
    ```
    `restore_sqlite_database()` verifies manifest schema, size, `integrity_check == "ok"`, constant-time SHA-256 match, creates a pre-restore safety snapshot, and atomically replaces the target database.
 3. **Retention & Migrations:**
-   - Schema migrations run idempotently on store initialization (`schema_migrations`, `identity_schema_migrations`).
-   - Protect backup snapshots with repository-aligned retention and POSIX `0600` permissions (backups contain session hashes and governance/audit history).
+   - Schema migrations run idempotently on store initialization (`schema_migrations` v1–v5 including durable service histories, and `identity_schema_migrations` v1–v2). Upgrading an existing pre-v5 disk DB creates an automatic verified `.pre-v5.<ts>.bak` snapshot and executes v5 DDL inside `BEGIN IMMEDIATE`; see [database_operations_runbook.md](database_operations_runbook.md) and [artifact_workspace_lifecycle_runbook.md](artifact_workspace_lifecycle_runbook.md).
+   - Synchronize backups of `agentforge.db` with `agentforge-artifacts/` (SQLite backup manifests cover only `.db` tables, not disk `.patch` files) and protect with POSIX `0600` permissions.
 4. **SQLite-to-PostgreSQL Future Transition (Multi-Replica Prerequisite):**
    - Do **not** scale `agentforge` beyond 1 replica on SQLite (`SQLITE_BUSY` / per-host file lock limit).
    - Multi-replica cutover requires a dedicated engineering sprint implementing `psycopg` v3 stores, row-level locking (`SELECT ... FOR UPDATE`), connection pooling (`psycopg_pool` / PgBouncer), and PL/pgSQL immutability triggers before setting `STORAGE_BACKEND=postgres`.

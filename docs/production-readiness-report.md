@@ -1,9 +1,12 @@
 # AgentForge Production Readiness Report
 **Release Version:** `v0.11.0`  
-**Date:** 2026-11-24  
+**Date:** 2026-11-24 *(Historical Sprint 10 Baseline)*
 **Author:** Principal AI Systems Architect & DevSecOps Lead  
 **Repository:** `https://github.com/swikarb69/AgentForge.git`  
-**Status:** **PRODUCTION READY — APPROVED FOR RELEASE**
+**Historical Sprint 10 Status:** Baseline Approved *(Superseded operationally by Phases 5.1–5.15; see [production_readiness_assessment.md](production_readiness_assessment.md) and [production_deployment_runbook.md](production_deployment_runbook.md) for current Conditionally Ready status and external infrastructure prerequisites)*
+
+> [!NOTE]
+> **Historical Document Context:** This report captured the initial Sprint 10 milestone (`2026-11-24`). Subsequent hardening added Keycloak OIDC/BFF PKCE authentication, React Governance SPA, execution broker socket isolation, SQLite-backed HTTP rate limiting, Migration v5 durable service histories, and `LifecycleReconciler`. In current production configuration (`PUBLIC_METRICS_ENABLED=false`), `GET /api/v1/metrics` requires authentication, and live production deployment remains pending external infrastructure provisioning.
 
 ---
 

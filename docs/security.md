@@ -7,13 +7,13 @@ This document details the security posture, threat model, defense mechanisms, an
 ## 1. Security Status
 
 > [!IMPORTANT]
-> **Sprint 10 Status**: Full Production Hardened (`v0.11.0`).
-> - **Container Security**: Multi-stage Docker build, dedicated unprivileged system user (`agentforge`, UID 10001), health check probe.
-> - **Sandbox Isolation**: Isolated ephemeral container execution with strict cgroup limits (512MB RAM, 1 CPU, 30s timeout, read-only root filesystem, dropped capabilities `ALL`, zero network access).
-> - **Non-Bypassable Human Boundaries**: Enforced human approval for release candidates and remote branch push; **Zero Auto-Merge** permanently enforced.
-> - **Host Execution Boundary**: Host execution fallback strictly forbidden. If container execution fails or Docker is unavailable, the pipeline terminates safely rather than executing untrusted code on the host.
-> - **API Security**: Security headers (`nosniff`, `DENY`, `max-age=31536000`, `default-src 'self'`), configurable CORS policy, and API key authentication (`X-API-Key` / `Bearer`).
-> - **Secrets Management**: Pydantic `SecretStr` for all tokens and keys, header-based AI provider authentication (no URL query exposure), automatic redaction in logs and diagnostic outputs, `.dockerignore` / `.gitignore` shielding.
+> **Security Architecture Baseline (`v0.11.0`, Phases 5.1–5.15)**:
+> - **Container & Broker Security**: Multi-stage Docker build (`target=app-runtime` omits Docker CLI; UID `10001`), read-only rootfs, dropped capabilities (`ALL`), dedicated `execution-broker` authenticating over bearer token (`EXECUTION_BROKER_AUTH_TOKEN_FILE`) to `tecnativa/docker-socket-proxy` (`BUILD=0`, `EXEC=0`, `SECRETS=0`, `NETWORKS=0`).
+> - **Sandbox Isolation**: Isolated ephemeral container execution (`512m` max RAM, `2.0 CPU` broker cap, `60s` max timeout, `64` PIDs, `--read-only`, `--cap-drop ALL`, `--network none`) and strict `HOST_EXECUTION_FALLBACK_ALLOWED=false`.
+> - **Non-Bypassable Human Boundaries**: Explicit human approval (`ArtifactBinding` SHA-256 + `SqliteArtifactVault`), separation of duties, immutable SHA-256 hash-chained `approval_audit_events`, and `AUTO_MERGE_ALLOWED=false`.
+> - **OIDC/BFF Authentication, ACLs & Rate Limiting**: Production Keycloak OIDC (`RS256`/`PS256`/`ES256`, PKCE `S256`, `HttpOnly`/`Secure`/`SameSite=Lax` BFF sessions, `X-CSRF-Token` + `Origin`), strict `(issuer, subject)` identity mapping, explicit per-repository ACLs (`user_repository_permissions` — Keycloak `administrator` never bypasses repo ACLs), and two-layer SQLite + Nginx HTTP rate limiting.
+> - **TLS Edge & API Headers**: Production TLS 1.2/1.3 + `Strict-Transport-Security` enforced at `tls-proxy` (`deploy/nginx/agentforge-tls.conf.template`), OpenAPI `/docs`/`/redoc`/`/openapi.json` disabled in production, and `PUBLIC_METRICS_ENABLED=false` requiring auth for `/api/v1/metrics`.
+> - **Secrets Management**: Pydantic `SecretStr` + `*_FILE` read-only mount injection for 7 secret variables, header-based AI provider auth, automatic log/diagnostic redaction (`RedactingLogFilter`), `.dockerignore` / `.gitignore` shielding. (See [security_operations_runbook.md](security_operations_runbook.md) for incident response.)
 
 ---
 
@@ -106,12 +106,11 @@ All HTTP responses emitted by the FastAPI service enforce security headers:
 - `Strict-Transport-Security: max-age=31536000; includeSubDomains`
 - `Content-Security-Policy: default-src 'self'`
 
-### API Key Authentication:
-When `API_KEY_AUTH_ENABLED=True`:
-- All `/api/v1/*` routes (except `/api/v1/health` and `/api/v1/version`) require authentication.
-- Accepts `X-API-Key: <key>` or `Authorization: Bearer <key>`.
-- Invalid or missing keys return `401 Unauthorized`.
-- Public endpoints (`/api/v1/health`, `/api/v1/version`, `/docs`, `/redoc`, `/openapi.json`) and CORS `OPTIONS` preflight requests remain accessible.
+### Authentication Modes (Production vs. Development):
+In `ENVIRONMENT=production`, authentication is enforced unconditionally (`settings.is_auth_enforced == True`) via either Keycloak OIDC/BFF + Bearer JWT (`OIDC_ENABLED=true`, recommended with `API_KEY_AUTH_ENABLED=false`) or explicit static API keys (`API_KEY_AUTH_ENABLED=true` with non-empty `API_KEY`/`API_KEY_FILE`):
+- Public endpoints exempt from API authentication in production: `/api/v1/health`, `/api/v1/version`, `/api/v1/ready`, `/api/v1/auth/login`, `/api/v1/auth/callback`, `/api/v1/auth/logout`, `/api/v1/auth/session`, plus CORS `OPTIONS` preflight requests.
+- `/docs`, `/redoc`, and `/openapi.json` are disabled (`None`) when `ENVIRONMENT=production`, and `/api/v1/metrics` requires authentication unless `PUBLIC_METRICS_ENABLED=true`.
+- Protected repository endpoints enforce explicit `user_repository_permissions` ACLs in addition to caller authentication.
 
 ---
 

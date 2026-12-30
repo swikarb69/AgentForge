@@ -107,10 +107,15 @@ Terminate HTTPS/TLS upstream in front of Nginx and enable HSTS (`Strict-Transpor
 
 ## 5. Hardened Production Stack (`docker-compose.prod.yml`)
 
-For production deployments with OIDC SSO, TLS termination, internal-only backend/frontend networking, read-only root filesystems, dropped Linux capabilities, and pinned `docker-socket-proxy` digest:
+For production deployments with OIDC SSO, TLS termination (`deploy/nginx/agentforge-tls.conf.template`), HTTP rate limiting, internal-only backend/frontend networking, read-only root filesystems, dropped Linux capabilities, and pinned upstream digests, follow [production_deployment_runbook.md](production_deployment_runbook.md) and [production-cutover-checklist.md](production-cutover-checklist.md).
+
+Bare `docker compose -f docker-compose.prod.yml up -d` is **not** sufficient on its own: startup fails closed unless required configuration (`OIDC_ISSUER_URL`, `APP_PUBLIC_BASE_URL`, `CORS_ORIGINS`, `TLS_CERT_PATH`, `TLS_KEY_PATH`), read-only `*_FILE` secrets ([`deploy/secrets/docker-compose.secrets.example.yml`](../deploy/secrets/docker-compose.secrets.example.yml)), external Keycloak `26.x` realm rendering (`scripts/render_keycloak_realm.py`), and `agentforge-sandbox:latest` (`sandbox/Dockerfile`) are provisioned first:
 
 ```bash
-docker compose -f docker-compose.prod.yml up -d
+docker build -f sandbox/Dockerfile -t agentforge-sandbox:latest -t agentforge-sandbox:0.11.0 .
+docker compose -f docker-compose.prod.yml build
+docker compose -f docker-compose.prod.yml -f /etc/agentforge/docker-compose.secrets.yml config -q
+docker compose -f docker-compose.prod.yml -f /etc/agentforge/docker-compose.secrets.yml up -d
 ```
 
-See [phase-5-production-hardening.md](phase-5-production-hardening.md) for prerequisite TLS certificate provisioning, Keycloak production realm rendering (`scripts/render_keycloak_realm.py`), `*_FILE` runtime secret injection, backup/restore procedures (`scripts/db_backup.py`, `scripts/db_restore.py`), observability, and rollback steps.
+See also [database_operations_runbook.md](database_operations_runbook.md), [artifact_workspace_lifecycle_runbook.md](artifact_workspace_lifecycle_runbook.md), [security_operations_runbook.md](security_operations_runbook.md), and [monitoring_and_maintenance_runbook.md](monitoring_and_maintenance_runbook.md).

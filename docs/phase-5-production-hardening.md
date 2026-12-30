@@ -9,21 +9,17 @@
 
 ```text
 Internet / Corporate Users
-  │ HTTPS (TLSv1.2 / TLSv1.3, HSTS enabled)
+  │ HTTPS (TLSv1.2 / TLSv1.3, HSTS, limit_req_zone)
   ▼
-agentforge-tls-proxy (nginxinc/nginx-unprivileged:1.27-alpine, read_only, cap_drop ALL)
-  │ HTTP (agentforge-internal) + X-Forwarded-Proto: https
-  ▼
-agentforge-frontend (agentforge-frontend:0.11.0, NO host ports, read_only, cap_drop ALL)
-  │ HTTP (agentforge-internal)
-  ▼
-agentforge-app (agentforge:0.11.0 target=app-runtime, NO host ports, NO Docker CLI, read_only, cap_drop ALL)
-  ├──► Keycloak 26.x IdP (HTTPS issuer + RS256 JWKS)
-  ├──► Gemini API (gemini-2.5-flash via provider-owned httpx.AsyncClient)
-  ├──► SQLite WAL Store (/app/agentforge-storage/agentforge.db, 0600 permissions)
-  └──► agentforge-execution-broker (HTTP broker-auth on agentforge-internal)
-         └──► agentforge-docker-proxy (pinned sha256 digest on broker-internal)
-                └──► agentforge-sandbox (ephemeral isolated container, --network none, --read-only)
+agentforge-tls-proxy (nginx:1.27-alpine UID 101:101, 172.30.10.250, read_only, cap_drop ALL)
+  ├──[/api/*]──► agentforge-app (agentforge:0.11.0 app-runtime, NO host ports, NO Docker CLI, UID 10001)
+  │                ├──► Keycloak 26.x IdP (HTTPS issuer + RS256/PS256/ES256 JWKS)
+  │                ├──► Gemini API (gemini-2.5-flash via provider-owned httpx.AsyncClient)
+  │                ├──► SQLite WAL Store (/app/agentforge-storage/agentforge.db, 0600, v5 durable histories)
+  │                └──► agentforge-execution-broker (HTTP broker-auth on agentforge-internal)
+  │                       └──► agentforge-docker-proxy (pinned sha256 digest on broker-internal)
+  │                              └──► agentforge-sandbox (--network none, --read-only)
+  └──[/]──────► agentforge-frontend (nginxinc/nginx-unprivileged:1.27-alpine, NO host ports, UID 101:101)
 ```
 
 ---
@@ -53,8 +49,11 @@ Copy [`.env.example`](../.env.example) to `.env` or inject environment values vi
 - `APP_PUBLIC_BASE_URL=https://<your-domain>`
 - `OIDC_ISSUER_URL=https://<your-keycloak-domain>/realms/agentforge`
 - `CORS_ORIGINS=["https://<your-domain>"]`
-- `TLS_CERT_PATH=/path/to/tls.crt` and `TLS_KEY_PATH=/path/to/tls.key`
+- `RATE_LIMIT_ENABLED=true`, `RATE_LIMIT_FAIL_CLOSED=true`, `RATE_LIMIT_TRUSTED_PROXIES=["172.30.10.250/32"]`, `TLS_PROXY_INTERNAL_IP=172.30.10.250`
+- `TLS_CERT_PATH=/etc/agentforge/tls/tls.crt` and `TLS_KEY_PATH=/etc/agentforge/tls/tls.key`
 - `NGINX_SERVER_NAME=<your-domain>`
+
+*(See [production_deployment_runbook.md](production_deployment_runbook.md) for full `*_FILE` secret provisioning, rate-limit proxy trust validation, and preflight checks.)*
 
 ---
 
@@ -97,7 +96,7 @@ python scripts/render_keycloak_realm.py \
 
 ## 6. TLS Certificate Provisioning & Proxy Configuration
 
-1. Provision your trusted CA certificate (`tls.crt`) and private key (`tls.key`) into an external root-owned / mode-`0600` host path or orchestrator Secret (e.g., `/etc/agentforge/tls/` or `deploy/tls/`, which is gitignored except `.gitkeep`).
+1. Provision your trusted CA certificate (`tls.crt`, `0644 root:101`) and private key (`tls.key`, `0640 root:101`) into an external host path (e.g., `/etc/agentforge/tls/`, never committed to Git; `.dockerignore` excludes `deploy/tls/`).
 2. [`deploy/nginx/agentforge-tls.conf.template`](../deploy/nginx/agentforge-tls.conf.template) configures:
    - `TLSv1.2` + `TLSv1.3` only, strong AEAD ciphers, `ssl_session_tickets off`, `server_tokens off`, `client_max_body_size 2m`.
    - Controlled `X-Forwarded-Proto https` header injection toward internal `frontend:8080`.
@@ -111,10 +110,10 @@ python scripts/render_keycloak_realm.py \
 
 > **Compose `tmpfs` Note:** In rehearsal and Compose setups on Windows Docker Desktop under `read_only: true`, use bare path entries (e.g., `- /tmp`) for `agentforge` and `execution-broker` services, while `tls-proxy` retains explicit ownership options (`/tmp:uid=101,gid=101`, `/var/run:uid=101,gid=101`, etc.) cleanly.
 
-Validate & start:
+Validate & start (with external secrets overlay and env variables populated; see [production_deployment_runbook.md](production_deployment_runbook.md)):
 ```bash
-docker compose -f docker-compose.prod.yml config -q
-docker compose -f docker-compose.prod.yml up -d
+docker compose -f docker-compose.prod.yml -f /etc/agentforge/docker-compose.secrets.yml config -q
+docker compose -f docker-compose.prod.yml -f /etc/agentforge/docker-compose.secrets.yml up -d
 ```
 
 For local HTTP developer work, [`docker-compose.yml`](../docker-compose.yml) binds backend port `8000` exclusively to `127.0.0.1:8000:8000` rather than `0.0.0.0:8000`.

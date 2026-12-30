@@ -19,26 +19,11 @@ $$\text{Understand} \longrightarrow \text{Plan} \longrightarrow \text{Implement}
 ## Current Project Status
 
 > [!NOTE]
-> **Sprint 10 — Production Readiness, System Hardening & Final Integration (Current Release: v0.11.0)**
+> **Release v0.11.0 — Implemented Hardened Baseline vs. Pending External Provisioning**
 >
-> AgentForge is being built incrementally using an **Agile + Scrum-inspired iterative methodology**.
->
-> **Implemented in Sprints 0 through 10**:
-> - Core FastAPI application foundation (`backend/app/main.py`) & Pydantic settings config (`backend/app/core/config.py`).
-> - **Repository Intelligence Subsystem**: Scanner, AST Parser, Code Chunker, In-Memory Repository Index, and Deterministic Search (`backend/app/repository/`, `backend/app/parsing/`, `backend/app/indexing/`).
-> - **Issue Intelligence Subsystem**: Issue Parser (`IssueParser`), Requirement Extractor (`RequirementExtractor`), Entity & Reference Extractor (`ReferenceExtractor`), and Repository-Aware Matcher (`IssueMatcher`) (`backend/app/issue/`).
-> - **Issue Context Pipeline**: High-level service (`IssueContextBuilder`) mapping software issue requirements directly to codebase files, symbols, and code chunks with explainable scoring breakdowns and unresolved reference tracking.
-> - **Planning Engine Subsystem**: Impact analysis, implementation task generation, requirement traceability, acceptance verification planning, dependency analysis & cycle detection, risk analysis, grounded assumption extraction, plan validation, and planning service (`backend/app/planning/`).
-> - **Code Generation Engine Subsystem**: Bounded source context extraction, replaceable provider interface (Mock, OpenAI, and Gemini with header auth and token usage tracking), versioned injection-resistant prompt templates (`v1.0`), structured code generator, patch validator with AST syntax checking, unified diff patch builder, and artifact storage (`backend/app/generation/`).
-> - **Execution & Verification Sandbox Subsystem**: Ephemeral isolated workspace manager with sensitive file filtering and quotas, secure patch application with path traversal / protected file defenses, locked-down Docker runner with unprivileged non-root user `10001:10001`, dropped capabilities `ALL`, read-only rootfs, tmpfs, network isolation `none`, and strict No-Host-Fallback, test execution parser, and verification engine (`backend/app/execution/`).
-> - **Debugging & Automatic Repair Subsystem**: Failure classification, evidence collection & stack trace attribution, root cause analysis engine, bounded repair strategy engine, bounded repair proposal generation, isolated ephemeral sandbox verification, loop & duplicate patch detection via SHA-256 hashing, human review escalation for environment defects, and high-risk approval pauses (`backend/app/debugging/`).
-> - **Code Review & Quality Assurance Subsystem**: 24 built-in deterministic rules across 7 categories, deterministic AST static analyzer, security vulnerability pattern detector (SQL injection, shell injection, code execution, secret leakage with redaction, path traversal, deserialization, tempfiles), architecture analyzer (circular import DFS cycle detection, unidirectional layer boundaries, unapproved dependencies, coupling), regression analyzer (plan scope compliance, acceptance criteria verification, sandbox verification defects, test assertion validation), evidence collector with SHA-256 hashing, explainable 0-100 quality scoring, gating state machine (`APPROVED`, `APPROVED_WITH_COMMENTS`, `REQUIRES_CHANGES`, `BLOCKED`), markdown report generation, and repository immutability (`backend/app/review/`).
-> - **Human Approval & Controlled Release Subsystem**: Explicit human authorization boundary, separation of duties, role-based & risk-tiered approval policies (LOW, MEDIUM, HIGH, CRITICAL), deterministic state machine, on-read & sweep expiration management, SHA-256 hash-chained tamper-evident audit trail with secret sanitization, 13-point release readiness validation engine, controlled release providers (Mock & GitHub REST), zero-auto-merge enforcement (strictly creates release candidate branches and pull requests), and release tracking (`backend/app/approval/`).
-> - **End-to-End Orchestration Engine Subsystem**: Central workflow orchestration control plane coordinating all 9 pipeline stages, state machines (`WorkflowStateMachine`, `StageStateMachine`), validated execution context and cryptographic artifact binding (`WorkflowContext`, `WorkflowArtifactReferences`), topological DAG execution engine with exponential backoff and timeouts (`WorkflowExecutor`), storage engine with optimistic locking and idempotency tracking (`WorkflowStore`, `InMemoryWorkflowStore`, `SqliteWorkflowStore`, `FileWorkflowStore`), recovery and pause/resume manager with SHA-256 integrity verification (`WorkflowRecoveryManager`), event-driven telemetry bus (`WorkflowEventBus`) with recursive secret redaction, and unified facade service (`OrchestrationService`) (`backend/app/orchestration/`).
-> - **Production Readiness & System Hardening (Sprint 10)**: Multi-stage non-root container (`Dockerfile`, `.dockerignore`), HTTP security headers (`nosniff`, `DENY`, `CSP`), API key authentication middleware (`X-API-Key` / `Bearer`), live telemetry and health probes (`/api/v1/health`, `/api/v1/version`, `/api/v1/ready`, `/api/v1/metrics`), distributed request tracing (`X-Correlation-ID`), production deployment (`docker-compose.yml`), CI dependency vulnerability scanning (`pip-audit`), and 10-scenario acceptance test suite (`tests/e2e/test_agentforge_e2e.py`).
-> - **REST APIs**: Endpoints across Repositories, Issues, Planning, Generation, Execution, Debugging, Reviews, Human Approval, Workflows, Readiness, and Metrics.
-> - **Testing Architecture**: Complete Pytest unit, integration, security, and acceptance test suites (`tests/`) with 727+ passing tests and $\ge 87.5\%$ coverage.
-> - **CI/CD & Security**: GitHub Actions pipeline (`.github/workflows/ci.yml`) enforcing Ruff, MyPy, Bandit, pip-audit, Docker build, and Pytest coverage.
+> - **Implemented & Tested in Repository / CI:** Full 9-stage autonomous orchestration pipeline (`backend/app/`), React 19 BFF Governance SPA (`frontend/`), Keycloak OIDC (Authorization Code + PKCE `S256` + `HttpOnly` SQLite BFF sessions + CSRF/Origin validation), repository-scoped RBAC/ACL enforcement (`user_repository_permissions`), separation of duties & immutable SHA-256 hash-chained approval/release vault (`artifact_vault`, `approval_audit_events`), Docker execution broker + `docker-socket-proxy` isolation, two-layer HTTP rate limiting (`IngressRateLimitMiddleware` / `ActorRateLimitMiddleware` + Nginx `limit_req_zone`), SQLite WAL Migration v5 durable service histories + online checksummed backup/restore (`scripts/db_backup.py`, `scripts/db_restore.py`), and `LifecycleReconciler` artifact/workspace recovery.
+> - **Current Test Baseline:** **1,144 passed, 26 skipped** (Docker/live-gated tests) in full non-Docker backend pytest suite, **4 passed** Playwright E2E specs, **0 issues** across Ruff lint/format, MyPy (`133` files), and Bandit.
+> - **Pending External Infrastructure:** Live production Linux host, DNS, public CA TLS certificates, external PostgreSQL-backed Keycloak 26.x cluster, host secret files (`/etc/agentforge/secrets/`), off-host encrypted backups, and external monitoring/alerting are **not yet provisioned** (see [docs/production_deployment_runbook.md](docs/production_deployment_runbook.md)).
 
 ---
 
@@ -96,17 +81,28 @@ AgentForge/
 │       ├── __init__.py
 │       ├── main.py                    # FastAPI entrypoint
 │       ├── api/
+│       │   ├── dependencies.py        # Auth actor & repo ACL route dependencies
 │       │   └── routes/
+│       │       ├── approval.py        # Human approval, readiness & release APIs
+│       │       ├── auth.py            # Keycloak OIDC BFF, identity link & ACL APIs
+│       │       ├── dashboard.py       # Dashboard summary telemetry APIs
 │       │       ├── debugging.py       # Debugging & Automatic Repair APIs
 │       │       ├── execution.py       # Sandboxed Execution APIs
 │       │       ├── generation.py      # Code Generation APIs
 │       │       ├── issues.py          # Issue Intelligence APIs
 │       │       ├── planning.py        # Planning Engine APIs
 │       │       ├── repositories.py    # Repository Analysis & Search APIs
-│       │       ├── reviews.py         # Code Review APIs
+│       │       ├── review.py          # Code Review APIs
 │       │       └── workflows.py       # Central Orchestration APIs
+│       ├── approval/                  # Vault, governance store, OIDC, BFF & release
 │       ├── core/
-│       │   └── config.py              # Pydantic Settings
+│       │   ├── config.py              # Pydantic Settings & *_FILE secret loader
+│       │   ├── db_maintenance.py      # Online SQLite backup & atomic restore
+│       │   ├── lifecycle_reconciler.py # Reference-checked orphan & workspace reaper
+│       │   ├── logging_config.py      # Secret-redacting JSON/text logging
+│       │   ├── rate_limit.py          # SQLite WAL rate-limiting middleware
+│       │   ├── service_history.py     # Migration v5 durable service history store
+│       │   └── telemetry.py           # Readiness, metrics & correlation IDs
 │       ├── debugging/
 │       │   ├── classifier.py          # Failure classification engine
 │       │   ├── evidence_collector.py  # Failure evidence & stack trace attribution
@@ -119,7 +115,9 @@ AgentForge/
 │       │   └── service.py             # Debugging session management service
 │       ├── execution/
 │       │   ├── applier.py             # Safe patch applier
-│       │   ├── docker_runner.py       # Hardened Docker execution runner
+│       │   ├── broker.py              # Isolated HTTP sandbox execution broker
+│       │   ├── docker_runner.py       # Hardened CLI & Broker Docker runners
+│       │   ├── gatekeeper.py          # Container & payload validation rules
 │       │   ├── models.py              # Execution & verification schemas
 │       │   ├── parser.py              # Test output parser
 │       │   ├── service.py             # Verification engine service
@@ -127,10 +125,12 @@ AgentForge/
 │       ├── generation/
 │       │   ├── generator.py           # Structured code generator
 │       │   ├── models.py              # Generation schemas
-│       │   ├── patch_builder.py       # Unified diff builder
+│       │   ├── patch.py               # Unified diff & atomic artifact builder
 │       │   ├── prompts.py             # Prompt templates
-│       │   ├── providers.py           # Mock & Gemini LLM providers
+│       │   ├── provider.py            # Mock, OpenAI & Gemini LLM providers
+│       │   ├── service.py             # Generation service & durable history
 │       │   └── validator.py           # AST patch validator
+│       ├── review/                    # Deterministic static/security/arch review
 │       ├── indexing/
 │       │   ├── chunker.py             # Structural code chunker
 │       │   └── index.py               # In-memory repository index & search
@@ -175,9 +175,11 @@ AgentForge/
 │   └── sample-project/                # Fixture repository for integration testing
 │
 ├── deploy/
-│   ├── keycloak/                      # Local Keycloak realm & client definitions
-│   └── nginx/                         # Production-style single-origin SPA + /api reverse proxy
+│   ├── keycloak/                      # Base realm & client definition
+│   ├── nginx/                         # Plain HTTP dev & production TLS reverse-proxy configs
+│   └── secrets/                       # Production *_FILE secret mount examples (no secrets)
 │
+├── scripts/                           # Operator backup, restore & realm render utilities
 ├── frontend/
 │   ├── src/                           # React 19 + TypeScript BFF Governance SPA
 │   ├── e2e/                           # Playwright end-to-end verification tests
@@ -190,25 +192,17 @@ AgentForge/
 │       └── security_policy.json       # Baseline security limits & policy schema
 │
 ├── tests/
-│   ├── unit/                          # Unit test suite
-│   └── integration/                   # Pipeline & API integration test suite
+│   ├── unit/                          # Unit, security & lifecycle chaos suites
+│   ├── integration/                   # Pipeline, broker & isolation suites
+│   └── e2e/                           # Complete FastAPI workflow acceptance suite
 │
-├── docs/                              # Architecture & specification docs
-│   ├── architecture.md
-│   ├── development-methodology.md
-│   ├── repository-intelligence.md
-│   ├── issue-intelligence.md
-│   ├── planning-engine.md
-│   ├── code-generation.md
-│   ├── execution-sandbox.md
-│   ├── debugging-and-repair.md
-│   ├── code-review-and-quality.md
-│   ├── approval-and-release.md
-│   ├── end-to-end-orchestration.md
-│   ├── security.md
-│   ├── testing.md
-│   ├── deployment.md
-│   └── roadmap.md
+├── docs/                              # Architecture, audit & operations runbooks
+│   ├── production_deployment_runbook.md
+│   ├── database_operations_runbook.md
+│   ├── artifact_workspace_lifecycle_runbook.md
+│   ├── security_operations_runbook.md
+│   ├── monitoring_and_maintenance_runbook.md
+│   └── ...
 │
 ├── .github/
 │   └── workflows/
@@ -220,7 +214,10 @@ AgentForge/
 ├── CONTRIBUTING.md                   # Contribution guidelines
 ├── LICENSE                           # MIT License
 ├── README.md                         # Documentation
-├── docker-compose.yml                # Local container orchestration
+├── docker-compose.yml                # Local backend Compose
+├── docker-compose.frontend.yml       # Local frontend overlay
+├── docker-compose.keycloak.yml       # Local Keycloak dev overlay (`start-dev` only)
+├── docker-compose.prod.yml           # Hardened production Compose stack
 └── pyproject.toml                    # Build & tool configuration
 ```
 
@@ -255,11 +252,32 @@ cd frontend
 npm install
 npm run dev
 ```
-Or run both via Docker Compose with the frontend reverse-proxy override:
+Or run both locally in development via Docker Compose (`docker-compose.yml` + `docker-compose.frontend.yml` — development only; use [`docs/production_deployment_runbook.md`](docs/production_deployment_runbook.md) and `docker-compose.prod.yml` for production):
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.frontend.yml up -d
 ```
-See [docs/frontend-architecture.md](docs/frontend-architecture.md), [docs/api-frontend-contract.md](docs/api-frontend-contract.md), and [docs/keycloak-authentication.md](docs/keycloak-authentication.md) for authentication and deployment details.
+
+## Non-Negotiable Security Boundaries & Known Limitations
+
+- **Enforced Security Invariants:** `AUTO_MERGE_ALLOWED=false`, `HOST_EXECUTION_FALLBACK_ALLOWED=false`, mandatory human approval (`ArtifactBinding` SHA-256 + separation of duties), mandatory execution broker bearer auth + `docker-socket-proxy`, explicit per-repository ACLs (`user_repository_permissions` — Keycloak `administrator` never bypasses repo ACLs), OIDC Authorization Code + PKCE `S256` with server-side `HttpOnly`/`Secure` BFF sessions and CSRF protection (zero browser-held tokens), and two-layer HTTP rate limiting.
+- **Known Architectural & Operational Limitations:**
+  - Single-node SQLite WAL persistence (`STORAGE_BACKEND=sqlite`) — multi-replica horizontal backend scaling is **not** supported until PostgreSQL migration.
+  - External production host, DNS, CA TLS, external Keycloak 26.x, off-host encrypted backup automation, and external monitoring/alerting require operator provisioning before live cutover (tracked in [docs/production_readiness_assessment.md](docs/production_readiness_assessment.md)).
+  - `LifecycleReconciler` (`backend/app/core/lifecycle_reconciler.py`) is currently a Python API with 20 chaos tests; no HTTP admin route or standalone CLI wrapper exists yet.
+
+## Documentation Navigation
+
+| Area | Document |
+|---|---|
+| **Production Deployment** | [docs/production_deployment_runbook.md](docs/production_deployment_runbook.md) |
+| **Database, Migrations & Backups** | [docs/database_operations_runbook.md](docs/database_operations_runbook.md) |
+| **Artifacts & Workspaces Lifecycle** | [docs/artifact_workspace_lifecycle_runbook.md](docs/artifact_workspace_lifecycle_runbook.md) |
+| **Security Incident Response** | [docs/security_operations_runbook.md](docs/security_operations_runbook.md) |
+| **Monitoring & Maintenance** | [docs/monitoring_and_maintenance_runbook.md](docs/monitoring_and_maintenance_runbook.md) |
+| **Keycloak OIDC & Identity** | [docs/keycloak-authentication.md](docs/keycloak-authentication.md) |
+| **Security Architecture** | [docs/security.md](docs/security.md) |
+| **Cutover Checklist (28 Steps)** | [docs/production-cutover-checklist.md](docs/production-cutover-checklist.md) |
+| **Readiness & Audit Trail** | [docs/production_readiness_assessment.md](docs/production_readiness_assessment.md), [docs/phase_5_14_persistence_audit.md](docs/phase_5_14_persistence_audit.md), [docs/phase_5_15_documentation_audit.md](docs/phase_5_15_documentation_audit.md) |
 
 Endpoints:
 - Health Check: `http://localhost:8000/api/v1/health`
@@ -321,21 +339,13 @@ npm run test:e2e
 
 ---
 
-## Planned 11-Sprint Roadmap
+## Delivery History & Roadmap
 
-- **Sprint 0 — Foundation** (COMPLETED): Base application structure, config, testing, CI, docs.
-- **Sprint 1 — Repository Intelligence** (COMPLETED): Scanner, AST parser, chunker, in-memory index, search API.
-- **Sprint 2 — Issue Intelligence** (COMPLETED): Issue parser, requirement extractor, reference extractor, issue matcher.
-- **Sprint 3 — Planning Engine** (COMPLETED): Impact analyzer, task generator, dependency graph, risk analyzer, plan validator.
-- **Sprint 4 — Code Generation Engine** (COMPLETED): Source context builder, mock & Gemini providers, AST syntax validator, unified patch builder.
-- **Sprint 5 — Execution Sandbox Engine** (COMPLETED): Isolated workspace manager, secure patch applier, restricted Docker runner, test executor, verification engine.
-- **Sprint 6 — Debugging & Automatic Repair Engine** (COMPLETED): Failure classification, root cause analysis, bounded repair loop, loop detection, sandbox verification.
-- **Sprint 7 — Security & Code Review Engine** (COMPLETED): 24 static & security rules, AST analyzer, architecture cycles, regression analysis, report generator.
-- **Sprint 8 — Human Approval & Controlled Release** (COMPLETED): Human authorization boundary, separation of duties, 13-point readiness validation, tamper-evident audit trail, release candidate branches & PRs.
-- **Sprint 9 — Evaluation & Benchmarks** (NEXT): Benchmark evaluation suite and token/cost trackers.
-- **Sprint 10 — Production Polish**: Developer UI dashboard and final audit.
+- **Sprints 0–8:** Repository Intelligence, Issue Intelligence, Planning, Code Generation, Sandbox Execution, Automated Debugging & Repair, Security & Code Review, Human Approval & Controlled Release.
+- **Sprint 9–10 (`v0.11.0`):** End-to-end 9-stage orchestration, FastAPI hardening, React Governance SPA (`frontend/`), and E2E acceptance suite.
+- **Post-Sprint 10 Production Hardening (Phases 5.1–5.15):** Keycloak OIDC/BFF authentication (`ca38160`), hardened TLS edge (`docker-compose.prod.yml`) & CI pipeline (`93b3fdf`), SQLite-backed HTTP rate limiting & exact `/32` proxy trust (`a4086ac`), Migration v5 durable service histories & `LifecycleReconciler` (`882575d`), and canonical operations runbooks (`docs/`).
 
-For comprehensive sprint details, read [docs/roadmap.md](docs/roadmap.md).
+For historical sprint notes, see [docs/roadmap.md](docs/roadmap.md).
 
 ---
 

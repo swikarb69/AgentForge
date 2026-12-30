@@ -16,26 +16,26 @@ Every component within AgentForge must be testable without relying on external n
 
 ```text
 tests/
-├── unit/
-│   ├── test_health.py       # API health & version endpoint unit tests
-│   ├── test_config.py       # Pydantic configuration & env override tests
+├── unit/                          # Unit, security, OIDC, rate-limit, persistence & lifecycle chaos tests
+│   ├── test_health.py
+│   ├── test_config.py
+│   ├── test_security_hardening.py
+│   ├── test_rate_limiting.py
+│   ├── test_phase5_14_workflow_recovery_persistence.py
+│   ├── test_phase5_14_service_histories.py
+│   ├── test_phase5_14_lifecycle_chaos.py
 │   └── ...
 │
-├── integration/
-│   ├── test_app_init.py     # FastAPI ASGI initialization & OpenAPI schema tests
+├── integration/                   # Pipeline, broker, API & Docker isolation integration tests
+│   ├── test_app_init.py
+│   ├── test_docker_runtime_isolation.py
+│   ├── test_compose_broker_runtime.py
 │   └── ...
 │
-├── security/ [Planned - Sprint 7]
-│   └── test_security_policy.py  # Command injection & path traversal filter tests
-│
-├── agent/ [Planned - Sprint 4-8]
-│   └── test_state_machine.py    # Agent state machine transition tests
-│
-├── execution/ [Planned - Sprint 5]
-│   └── test_sandbox.py         # Docker sandbox runner isolation tests
-│
-└── e2e/ [Planned - Sprint 9]
-    └── test_end_to_end_flow.py # Complete Issue-to-PR workflow end-to-end tests
+└── e2e/                           # Complete backend API & workflow end-to-end acceptance suite
+    └── test_agentforge_e2e.py
+
+frontend/e2e/                      # Playwright Chromium governance UI & real-backend BFF specs
 ```
 
 ---
@@ -75,15 +75,23 @@ Prior to pushing any major milestone or sprint code to GitHub, developers and ag
 
 ---
 
-## 5. Running Tests Locally
+## 5. Running Tests & Quality Checks Locally
 
 ```bash
-# Run unit tests only
-pytest tests/unit
+# Run full non-Docker mock-mode backend suite
+AI_PROVIDER=mock GENERATION_PROVIDER=mock AGENTFORGE_LIVE_INTEGRATION_TESTS=false pytest -q
 
-# Run integration tests only
-pytest tests/integration
+# Run static quality and security checks
+ruff check .
+ruff format --check .
+mypy backend/app
+bandit -r backend/app -q
 
-# Run full test suite with coverage
-pytest --cov=backend/app --cov-report=term-missing
+# Run frontend unit/lint/build and Playwright E2E (inside frontend/)
+npm run format:check
+npm run typecheck
+npm run lint
+npm test
+npm run build
+npx playwright test --reporter=list
 ```

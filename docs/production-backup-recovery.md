@@ -4,9 +4,12 @@
 
 ---
 
-## 1. Recovery Objectives (Target Baseline)
-- **Target RPO (Recovery Point Objective):** `<= 6 hours` (via automated 6-hourly database snapshots + pre-change manual backups) — `0` transaction loss within active SQLite WAL during online backups.
-- **Target RTO (Recovery Time Objective):** `<= 30 minutes` for single-host database + container image rollback using local verified backups; `<= 2 hours` for full cold server rebuild from off-server encrypted backups + pinned container images.
+## 1. Recovery Objectives *(Proposed Operational Targets — Not Proven SLAs)*
+- **Proposed Target RPO (Recovery Point Objective):** `<= 6 hours` (via scheduled 6-hourly database snapshots + pre-change manual backups) — `0` transaction loss within active SQLite WAL during online backups; not yet automated in production.
+- **Proposed Target RTO (Recovery Time Objective):** `<= 30 minutes` for single-host database + container image rollback using verified backups; `<= 2 hours` for full cold server rebuild from off-server encrypted backups + pinned container images. *(Unproven until automated backups and live recovery drills run in production.)*
+
+> [!IMPORTANT]
+> **Backup Manifest Boundary:** `scripts/db_backup.py` manifests (`.sha256.json`) cover ONLY `agentforge.db`. External `.patch` files under `agentforge-artifacts/` (`generation/`, `repair/`) and external Keycloak PostgreSQL dumps must be backed up and restored alongside `agentforge.db`; see [database_operations_runbook.md](database_operations_runbook.md).
 
 ---
 

@@ -157,18 +157,26 @@ Production deployments MUST provide:
 | `OIDC_JWKS_URI` | `None` | Optional explicit JWKS URI override |
 | `OIDC_AUDIENCE` | `agentforge-api` | Must match `agentforge-api` audience mapper |
 | `OIDC_WEB_CLIENT_ID` | `agentforge-web` | BFF OIDC client ID |
-| `OIDC_WEB_CLIENT_SECRET` | `None` | Confidential client secret (redacted `SecretStr`) |
+| `OIDC_WEB_CLIENT_SECRET` | `None` | Confidential client secret (`SecretStr`) |
+| `OIDC_WEB_CLIENT_SECRET_FILE` | `None` | Preferred read-only secret file path (`/run/secrets/oidc_web_secret`) |
 | `OIDC_ALLOWED_ALGORITHMS` | `["RS256","PS256","ES256"]` | Asymmetric algorithms only |
 | `OIDC_ALLOWED_AZP` | `["agentforge-web","agentforge-api"]` | Authorized client IDs |
 | `OIDC_JWKS_CACHE_TTL_SECONDS` | `300` | `>= 30` seconds |
 | `OIDC_JWKS_REFRESH_MIN_INTERVAL_SECONDS` | `15` | Rate-limits unknown-`kid` refreshes |
 | `OIDC_HTTP_TIMEOUT_SECONDS` | `5.0` | Bounded timeout (`> 0`) |
+| `OIDC_CLOCK_SKEW_SECONDS` | `30` | Allowed JWT timestamp skew |
 | `OIDC_REQUIRE_EMAIL_VERIFIED` | `true` | Keep `true` |
 | `OIDC_ALLOW_INSECURE_HTTP` | `false` | Must remain `false` in production |
 | `OIDC_AUTO_PROVISION_USERS` | `true` | Creates isolated zero-privilege user; set `false` for strict pre-enrollment |
 | `APP_PUBLIC_BASE_URL` | `None` | Mandatory canonical `https://...` base URL in production (no trailing path/credentials) |
 | `OIDC_REDIRECT_URI` | `None` | Optional explicit `https://.../api/v1/auth/callback` override |
+| `BFF_SESSION_ENABLED` | `true` | Server-side SQLite BFF session lifecycle |
 | `BFF_COOKIE_SECURE` | `true` | Must remain `true` in production |
+| `BFF_COOKIE_NAME` | `agentforge_session` | `HttpOnly` session cookie |
+| `BFF_CSRF_COOKIE_NAME` | `agentforge_csrf` | Double-submit CSRF cookie |
+| `BFF_STATE_COOKIE_NAME` | `agentforge_oidc_state` | PKCE login-CSRF binding cookie |
+| `BFF_SESSION_TTL_SECONDS` | `28800` | Server session lifetime (8h default) |
+| `BFF_DEFAULT_REDIRECT_PATH` | `/` | Post-login fallback relative path |
 
 ---
 
@@ -194,5 +202,5 @@ Production deployments MUST provide:
 ## 11. Outstanding Production Prerequisites
 1. Provision production Keycloak 26.x cluster behind HTTPS with external PostgreSQL and backups.
 2. Configure production SMTP relay in Keycloak for email verification and password reset, then run live tests.
-3. Configure production reverse proxy (`deploy/nginx/agentforge.conf`) behind TLS termination with `APP_PUBLIC_BASE_URL=https://<your-domain>`, `OIDC_ALLOW_INSECURE_HTTP=false`, and `BFF_COOKIE_SECURE=true`.
-4. Provision and verify the production Keycloak/PostgreSQL cluster, production SMTP delivery, and end-to-end browser SSO login against production Keycloak.
+3. Configure production TLS reverse proxy (`deploy/nginx/agentforge-tls.conf.template` via `docker-compose.prod.yml`) with `APP_PUBLIC_BASE_URL=https://<your-domain>`, `OIDC_ALLOW_INSECURE_HTTP=false`, `BFF_COOKIE_SECURE=true`, and `RATE_LIMIT_TRUSTED_PROXIES=["172.30.10.250/32"]`.
+4. Provision and verify the production Keycloak/PostgreSQL cluster, production SMTP delivery, bootstrap admin + recovery procedure ([production_deployment_runbook.md](production_deployment_runbook.md) Section D), and end-to-end browser SSO login against production Keycloak.
