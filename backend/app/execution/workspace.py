@@ -4,6 +4,7 @@ import fnmatch
 import os
 import shutil
 import stat
+import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
@@ -200,6 +201,39 @@ class WorkspaceManager:
             file_count=total_files,
             size_bytes=total_bytes,
         )
+
+    def find_stale_workspaces(
+        self,
+        *,
+        retention_seconds: int | None = None,
+        now_ts: float | None = None,
+    ) -> list[tuple[Path, float]]:
+        """Return workspace directories older than WORKSPACE_RETENTION_SECONDS.
+
+        Read-only discovery helper; safe deletion requires workflow/approval
+        reference verification via LifecycleReconciler so active, paused,
+        failed, or uncertain workspaces are never deleted blindly.
+        """
+        if not self.workspace_root.is_dir():
+            return []
+        effective_retention = (
+            retention_seconds
+            if retention_seconds is not None
+            else settings.WORKSPACE_RETENTION_SECONDS
+        )
+        effective_now = now_ts if now_ts is not None else time.time()
+        root_resolved = self.workspace_root.resolve()
+        stale: list[tuple[Path, float]] = []
+        for entry in sorted(self.workspace_root.iterdir()):
+            if entry.name.startswith(".") or not entry.is_dir() or entry.is_symlink():
+                continue
+            resolved = entry.resolve()
+            if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+                continue
+            age = effective_now - entry.stat().st_mtime
+            if age >= effective_retention:
+                stale.append((entry, age))
+        return stale
 
     def cleanup(self, workspace: WorkspaceMetadata | str | Path) -> bool:
         """Recursively delete the workspace directory.

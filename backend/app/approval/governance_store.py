@@ -30,6 +30,7 @@ from backend.app.approval.exceptions import (
 )
 from backend.app.approval.models import ApprovalRequest
 from backend.app.approval.release_models import ReleaseExecutionRecord
+from backend.app.core.db_maintenance import backup_sqlite_database
 from backend.app.core.service_history import (
     delete_execution_sync,
     delete_generation_sync,
@@ -141,203 +142,240 @@ class SqliteGovernanceStore:
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
+    def _maybe_backup_before_v5_upgrade(self, conn: sqlite3.Connection) -> None:
+        """Create one verified pre-v5 backup when upgrading a pre-v5 disk DB."""
+        if self._is_memory:
+            return
+        db_file = Path(self._db_target)
+        if not db_file.is_file():
+            return
+        has_migrations = conn.execute(
+            """
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'schema_migrations'
+            """
+        ).fetchone()
+        if has_migrations is None:
+            return
+        row = conn.execute(
+            "SELECT COALESCE(MAX(version), 0) AS max_ver FROM schema_migrations"
+        ).fetchone()
+        max_ver = int(row["max_ver"]) if row is not None else 0
+        if max_ver <= 0 or max_ver >= 5:
+            return
+        if list(db_file.parent.glob(f"{db_file.name}.pre-v5.*.bak")):
+            return
+        ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        backup_path = db_file.parent / f"{db_file.name}.pre-v5.{ts}.bak"
+        backup_sqlite_database(db_file, backup_path, write_manifest=True)
+
     def _init_schema(self, conn: sqlite3.Connection) -> None:
         with self._lock:
             conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    applied_at TEXT NOT NULL
-                )
-                """
+            self._maybe_backup_before_v5_upgrade(conn)
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._apply_schema_ddl(conn)
+                conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    def _apply_schema_ddl(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL
             )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS approval_requests (
-                    approval_id TEXT PRIMARY KEY,
-                    repository_id TEXT NOT NULL,
-                    release_candidate_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    patch_hash TEXT NOT NULL,
-                    artifact_id TEXT,
-                    binding_seal TEXT NOT NULL,
-                    request_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS approval_requests (
+                approval_id TEXT PRIMARY KEY,
+                repository_id TEXT NOT NULL,
+                release_candidate_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                patch_hash TEXT NOT NULL,
+                artifact_id TEXT,
+                binding_seal TEXT NOT NULL,
+                request_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_approval_requests_repo_cand
-                ON approval_requests (repository_id, release_candidate_id)
-                """
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_approval_requests_repo_cand
+            ON approval_requests (repository_id, release_candidate_id)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS approval_audit_events (
+                row_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT UNIQUE NOT NULL,
+                approval_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                actor_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                previous_event_hash TEXT NOT NULL,
+                event_hash TEXT NOT NULL,
+                record_json TEXT NOT NULL,
+                UNIQUE (approval_id, sequence)
             )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS approval_audit_events (
-                    row_seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    event_id TEXT UNIQUE NOT NULL,
-                    approval_id TEXT NOT NULL,
-                    sequence INTEGER NOT NULL,
-                    actor_id TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    timestamp TEXT NOT NULL,
-                    previous_event_hash TEXT NOT NULL,
-                    event_hash TEXT NOT NULL,
-                    record_json TEXT NOT NULL,
-                    UNIQUE (approval_id, sequence)
-                )
-                """
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_audit_events_approval
+            ON approval_audit_events (approval_id, row_seq)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_audit_events_immutable_update
+            BEFORE UPDATE ON approval_audit_events
+            BEGIN
+                SELECT RAISE(ABORT, 'approval_audit_events are append-only');
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_audit_events_immutable_delete
+            BEFORE DELETE ON approval_audit_events
+            BEGIN
+                SELECT RAISE(ABORT, 'approval_audit_events are append-only');
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS release_executions (
+                release_id TEXT PRIMARY KEY,
+                repository_id TEXT NOT NULL,
+                approval_id TEXT NOT NULL,
+                candidate_id TEXT NOT NULL,
+                dry_run INTEGER NOT NULL CHECK (dry_run IN (0, 1)),
+                patch_hash TEXT NOT NULL,
+                artifact_id TEXT,
+                idempotency_key TEXT,
+                release_branch TEXT,
+                status TEXT NOT NULL CHECK (
+                    status IN ('IN_PROGRESS', 'SUCCEEDED', 'FAILED')
+                ),
+                lease_owner TEXT NOT NULL,
+                lease_expires_at TEXT NOT NULL,
+                result_json TEXT,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             )
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_release_live_approval_scope
+            ON release_executions (dry_run, repository_id, approval_id)
+            WHERE dry_run = 0
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_release_idempotency_scope
+            ON release_executions (dry_run, repository_id, idempotency_key)
+            WHERE idempotency_key IS NOT NULL
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+            VALUES (2, 'governance_store_v2', ?)
+            """,
+            (datetime.now(UTC).isoformat(),),
+        )
+        # Migration v3: approval binding immutability triggers & release_branch
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(release_executions)").fetchall()
+        }
+        if "release_branch" not in cols:
             conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_audit_events_approval
-                ON approval_audit_events (approval_id, row_seq)
-                """
+                "ALTER TABLE release_executions ADD COLUMN release_branch TEXT"
             )
-            conn.execute(
-                """
-                CREATE TRIGGER IF NOT EXISTS trg_audit_events_immutable_update
-                BEFORE UPDATE ON approval_audit_events
-                BEGIN
-                    SELECT RAISE(ABORT, 'approval_audit_events are append-only');
-                END
-                """
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_approval_requests_immutable_binding
+            BEFORE UPDATE ON approval_requests
+            WHEN
+                NEW.approval_id != OLD.approval_id
+                OR NEW.repository_id != OLD.repository_id
+                OR NEW.release_candidate_id != OLD.release_candidate_id
+                OR LOWER(NEW.patch_hash) != LOWER(OLD.patch_hash)
+                OR IFNULL(NEW.artifact_id, '') != IFNULL(OLD.artifact_id, '')
+                OR LOWER(NEW.binding_seal) != LOWER(OLD.binding_seal)
+            BEGIN
+                SELECT RAISE(
+                    ABORT,
+                    'Immutable approval binding columns cannot be modified'
+                );
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_approval_requests_no_delete
+            BEFORE DELETE ON approval_requests
+            BEGIN
+                SELECT RAISE(
+                    ABORT,
+                    'approval_requests cannot be deleted once persisted'
+                );
+            END
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+            VALUES (3, 'governance_store_v3_immutability_and_recovery', ?)
+            """,
+            (datetime.now(UTC).isoformat(),),
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS resource_ownership (
+                resource_type TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                repository_ref TEXT NOT NULL,
+                secondary_repo_ref TEXT,
+                owner_actor_id TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (resource_type, resource_id)
             )
-            conn.execute(
-                """
-                CREATE TRIGGER IF NOT EXISTS trg_audit_events_immutable_delete
-                BEFORE DELETE ON approval_audit_events
-                BEGIN
-                    SELECT RAISE(ABORT, 'approval_audit_events are append-only');
-                END
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS release_executions (
-                    release_id TEXT PRIMARY KEY,
-                    repository_id TEXT NOT NULL,
-                    approval_id TEXT NOT NULL,
-                    candidate_id TEXT NOT NULL,
-                    dry_run INTEGER NOT NULL CHECK (dry_run IN (0, 1)),
-                    patch_hash TEXT NOT NULL,
-                    artifact_id TEXT,
-                    idempotency_key TEXT,
-                    release_branch TEXT,
-                    status TEXT NOT NULL CHECK (
-                        status IN ('IN_PROGRESS', 'SUCCEEDED', 'FAILED')
-                    ),
-                    lease_owner TEXT NOT NULL,
-                    lease_expires_at TEXT NOT NULL,
-                    result_json TEXT,
-                    error_message TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_release_live_approval_scope
-                ON release_executions (dry_run, repository_id, approval_id)
-                WHERE dry_run = 0
-                """
-            )
-            conn.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_release_idempotency_scope
-                ON release_executions (dry_run, repository_id, idempotency_key)
-                WHERE idempotency_key IS NOT NULL
-                """
-            )
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
-                VALUES (2, 'governance_store_v2', ?)
-                """,
-                (datetime.now(UTC).isoformat(),),
-            )
-            # Migration v3: approval binding immutability triggers & release_branch
-            cols = {
-                str(r["name"])
-                for r in conn.execute(
-                    "PRAGMA table_info(release_executions)"
-                ).fetchall()
-            }
-            if "release_branch" not in cols:
-                conn.execute(
-                    "ALTER TABLE release_executions ADD COLUMN release_branch TEXT"
-                )
-            conn.execute(
-                """
-                CREATE TRIGGER IF NOT EXISTS trg_approval_requests_immutable_binding
-                BEFORE UPDATE ON approval_requests
-                WHEN
-                    NEW.approval_id != OLD.approval_id
-                    OR NEW.repository_id != OLD.repository_id
-                    OR NEW.release_candidate_id != OLD.release_candidate_id
-                    OR LOWER(NEW.patch_hash) != LOWER(OLD.patch_hash)
-                    OR IFNULL(NEW.artifact_id, '') != IFNULL(OLD.artifact_id, '')
-                    OR LOWER(NEW.binding_seal) != LOWER(OLD.binding_seal)
-                BEGIN
-                    SELECT RAISE(
-                        ABORT,
-                        'Immutable approval binding columns cannot be modified'
-                    );
-                END
-                """
-            )
-            conn.execute(
-                """
-                CREATE TRIGGER IF NOT EXISTS trg_approval_requests_no_delete
-                BEFORE DELETE ON approval_requests
-                BEGIN
-                    SELECT RAISE(
-                        ABORT,
-                        'approval_requests cannot be deleted once persisted'
-                    );
-                END
-                """
-            )
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
-                VALUES (3, 'governance_store_v3_immutability_and_recovery', ?)
-                """,
-                (datetime.now(UTC).isoformat(),),
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS resource_ownership (
-                    resource_type TEXT NOT NULL,
-                    resource_id TEXT NOT NULL,
-                    repository_ref TEXT NOT NULL,
-                    secondary_repo_ref TEXT,
-                    owner_actor_id TEXT,
-                    created_at TEXT NOT NULL,
-                    PRIMARY KEY (resource_type, resource_id)
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_resource_ownership_repo
-                ON resource_ownership (repository_ref, resource_type)
-                """
-            )
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
-                VALUES (4, 'governance_store_v4_resource_ownership', ?)
-                """,
-                (datetime.now(UTC).isoformat(),),
-            )
-            init_service_history_schema(conn)
-            conn.commit()
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_resource_ownership_repo
+            ON resource_ownership (repository_ref, resource_type)
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+            VALUES (4, 'governance_store_v4_resource_ownership', ?)
+            """,
+            (datetime.now(UTC).isoformat(),),
+        )
+        init_service_history_schema(conn)
 
     # ------------------------------------------------------------------
     # Approval request persistence
@@ -981,6 +1019,23 @@ class SqliteGovernanceStore:
             ReleaseExecutionRecord.model_validate_json(str(r["result_json"]))
             for r in rows
         ]
+
+    def list_release_patch_hashes(self) -> set[str]:
+        """Return lowercase SHA-256 patch hashes referenced by release records."""
+        conn = self._connect()
+        try:
+            with self._lock:
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT LOWER(patch_hash) AS ph
+                    FROM release_executions
+                    WHERE patch_hash IS NOT NULL AND patch_hash != ''
+                    """
+                ).fetchall()
+        finally:
+            if not self._is_memory:
+                conn.close()
+        return {str(r["ph"]) for r in rows if r["ph"]}
 
     # ------------------------------------------------------------------
     # Persistent cross-worker resource ownership tracking
