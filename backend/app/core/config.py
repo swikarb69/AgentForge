@@ -1,6 +1,7 @@
 """Application configuration management using Pydantic Settings."""
 
 import ipaddress
+import os
 from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlparse
@@ -56,6 +57,14 @@ def _validate_public_url(
     return errors
 
 
+def is_forbidden_db_path(resolved_path: str) -> bool:
+    """Return True if resolved_path points to an explicitly protected database."""
+    forbidden = os.environ.get("AGENTFORGE_FORBIDDEN_DB_PATH", "").strip()
+    if not forbidden or not resolved_path or resolved_path == ":memory:":
+        return False
+    return Path(resolved_path).resolve() == Path(forbidden).resolve()
+
+
 class Settings(BaseSettings):
     """AgentForge application settings and environment configuration."""
 
@@ -65,6 +74,14 @@ class Settings(BaseSettings):
         extra="ignore",
         case_sensitive=True,
     )
+
+    def __init__(self, **values: Any) -> None:
+        disable_dotenv = os.environ.get(
+            "AGENTFORGE_DISABLE_DOTENV", ""
+        ).strip().lower() in ("1", "true", "yes")
+        if disable_dotenv and "_env_file" not in values:
+            values["_env_file"] = None
+        super().__init__(**values)
 
     # Rate Limiting Configuration
     RATE_LIMIT_ENABLED: bool = True
@@ -166,6 +183,7 @@ class Settings(BaseSettings):
     MAX_FILES_PER_REQUEST: int = 10
     MAX_TASKS_PER_REQUEST: int = 20
     GENERATION_ARTIFACT_DIR: str = "agentforge-artifacts/generation"
+    REPAIR_ARTIFACT_DIR: str = "agentforge-artifacts/repair"
     PROTECTED_PATHS: list[str] = [
         ".env",
         ".env.*",

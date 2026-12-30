@@ -15,7 +15,7 @@ from typing import Any
 
 import anyio
 
-from backend.app.core.config import settings
+from backend.app.core.config import is_forbidden_db_path, settings
 from backend.app.orchestration.context import WorkflowContext
 from backend.app.orchestration.exceptions import (
     ConcurrencyConflictError,
@@ -303,6 +303,10 @@ class SqliteWorkflowStore(WorkflowStore):
                 self.db_path = url
 
         if self.db_path != ":memory:":
+            if is_forbidden_db_path(self.db_path):
+                raise RuntimeError(
+                    f"Refusing to open protected application database: {self.db_path}"
+                )
             db_file = Path(self.db_path)
             db_file.parent.mkdir(parents=True, exist_ok=True)
 

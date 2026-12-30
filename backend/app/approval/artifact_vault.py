@@ -33,7 +33,7 @@ from backend.app.approval.integrity import (
     verify_patch_integrity,
 )
 from backend.app.approval.models import ApprovalRole
-from backend.app.core.config import settings
+from backend.app.core.config import is_forbidden_db_path, settings
 
 _SENSITIVE_FIELD_NAMES = frozenset(
     {
@@ -125,6 +125,10 @@ def resolve_vault_db_path(db_path: str | Path | None = None) -> str:
             raise ArtifactVaultError(
                 "In-memory artifact vault is prohibited in production."
             )
+        if is_forbidden_db_path(raw):
+            raise ArtifactVaultError(
+                f"Refusing to open protected application database: {raw}"
+            )
         return raw
 
     if settings.STORAGE_BACKEND == "sqlite" or settings.is_production:
@@ -137,6 +141,10 @@ def resolve_vault_db_path(db_path: str | Path | None = None) -> str:
         if resolved == ":memory:" and settings.is_production:
             raise ArtifactVaultError(
                 "SQLite ':memory:' DATABASE_URL is prohibited in production."
+            )
+        if is_forbidden_db_path(resolved):
+            raise ArtifactVaultError(
+                f"Refusing to open protected application database: {resolved}"
             )
         return resolved
 

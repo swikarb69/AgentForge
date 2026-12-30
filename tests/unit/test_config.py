@@ -311,3 +311,34 @@ def test_production_proxy_trust_validation_positive_and_negative() -> None:
         RATE_LIMIT_TRUSTED_PROXIES=["10.0.0.0/8"],
     )
     assert dev_flex.validate_configuration() == []
+
+
+def test_dotenv_disable_and_forbidden_db_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify AGENTFORGE_DISABLE_DOTENV and forbidden DB guard fail closed."""
+    from backend.app.approval.artifact_vault import resolve_vault_db_path
+    from backend.app.approval.exceptions import ArtifactVaultError
+    from backend.app.core.config import is_forbidden_db_path
+    from backend.app.orchestration.storage import SqliteWorkflowStore
+
+    dotenv_dir = tmp_path / "env_probe"
+    dotenv_dir.mkdir()
+    (dotenv_dir / ".env").write_text("AI_PROVIDER=gemini\n", encoding="utf-8")
+    monkeypatch.chdir(dotenv_dir)
+    monkeypatch.delenv("AI_PROVIDER", raising=False)
+    monkeypatch.setenv("AGENTFORGE_DISABLE_DOTENV", "1")
+    isolated_cfg = Settings()
+    assert isolated_cfg.AI_PROVIDER == "mock"
+
+    monkeypatch.setenv("AGENTFORGE_DISABLE_DOTENV", "0")
+    loaded_cfg = Settings()
+    assert loaded_cfg.AI_PROVIDER == "gemini"
+
+    protected_db = tmp_path / "protected_app.db"
+    monkeypatch.setenv("AGENTFORGE_FORBIDDEN_DB_PATH", str(protected_db))
+    assert is_forbidden_db_path(str(protected_db)) is True
+    with pytest.raises(ArtifactVaultError, match="protected application database"):
+        resolve_vault_db_path(protected_db)
+    with pytest.raises(RuntimeError, match="protected application database"):
+        SqliteWorkflowStore(db_path=protected_db)

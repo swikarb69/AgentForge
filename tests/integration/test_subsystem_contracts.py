@@ -518,8 +518,12 @@ async def test_pipeline_repaired_patch_reaches_release() -> None:
     assert rel_rec.approval_id == appr_id
 
 
-def test_active_patch_fallback_resolution(tmp_path: Path) -> None:
+def test_active_patch_fallback_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Contract 10: _resolve_active_patch falls back systematically across tiers."""
+    from backend.app.core.config import settings
+
     # Tier 1: Shared data present
     ctx1 = WorkflowContext(
         workflow_id="wf-p1",
@@ -529,7 +533,7 @@ def test_active_patch_fallback_resolution(tmp_path: Path) -> None:
     )
     assert _resolve_active_patch(ctx1) == "patch-from-shared-data"
 
-    # Tier 2: Repair artifact file fallback
+    # Tier 2: Repair artifact file fallback (isolated inside tmp_path)
     repair_id = "rep-test-fallback"
     ctx2 = WorkflowContext(
         workflow_id="wf-p2",
@@ -538,17 +542,14 @@ def test_active_patch_fallback_resolution(tmp_path: Path) -> None:
         shared_data={},
     )
     ctx2.artifacts.repair_id = repair_id
-    rep_dir = Path("agentforge-artifacts/repair")
+    rep_dir = tmp_path / "artifacts" / "repair"
     rep_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "REPAIR_ARTIFACT_DIR", str(rep_dir))
     rep_file = rep_dir / f"{repair_id}.patch"
     rep_file.write_text("patch-from-repair-disk-file", encoding="utf-8")
-    try:
-        assert _resolve_active_patch(ctx2) == "patch-from-repair-disk-file"
-    finally:
-        if rep_file.exists():
-            rep_file.unlink()
+    assert _resolve_active_patch(ctx2) == "patch-from-repair-disk-file"
 
-    # Tier 3: Generation artifact file fallback
+    # Tier 3: Generation artifact file fallback (isolated inside tmp_path)
     gen_id = "gen-test-fallback"
     ctx3 = WorkflowContext(
         workflow_id="wf-p3",
@@ -557,15 +558,12 @@ def test_active_patch_fallback_resolution(tmp_path: Path) -> None:
         shared_data={},
     )
     ctx3.artifacts.generation_id = gen_id
-    gen_dir = Path("agentforge-artifacts/generation")
+    gen_dir = tmp_path / "artifacts" / "generation"
     gen_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "GENERATION_ARTIFACT_DIR", str(gen_dir))
     gen_file = gen_dir / f"{gen_id}.patch"
     gen_file.write_text("patch-from-generation-disk-file", encoding="utf-8")
-    try:
-        assert _resolve_active_patch(ctx3) == "patch-from-generation-disk-file"
-    finally:
-        if gen_file.exists():
-            gen_file.unlink()
+    assert _resolve_active_patch(ctx3) == "patch-from-generation-disk-file"
 
     # Tier 4: Empty string when nothing found
     ctx4 = WorkflowContext(

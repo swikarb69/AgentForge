@@ -199,7 +199,7 @@ class LifecycleReconciler:
         self.artifact_vault = artifact_vault
         self.workspace_manager = workspace_manager or WorkspaceManager()
         self.generation_dir = Path(generation_dir or settings.GENERATION_ARTIFACT_DIR)
-        self.repair_dir = Path(repair_dir or "agentforge-artifacts/repair")
+        self.repair_dir = Path(repair_dir or settings.REPAIR_ARTIFACT_DIR)
         self.quarantine_dir = Path(
             quarantine_dir or (self.generation_dir.parent / "_quarantine")
         )

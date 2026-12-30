@@ -227,7 +227,10 @@ def _resolve_active_patch(
             return str(repair_res.final_patch)
 
         # Check disk artifacts for repair
+        repair_root = Path(settings.REPAIR_ARTIFACT_DIR)
         for candidate_path in [
+            repair_root / f"{repair_id}.patch",
+            repair_root / f"{repair_id}.diff",
             Path(f"agentforge-artifacts/repair/{repair_id}.patch"),
             Path(f"agentforge-artifacts/repair/{repair_id}.diff"),
         ]:
@@ -249,10 +252,12 @@ def _resolve_active_patch(
             return str(gen_res.patch_content)
 
         # Check disk artifacts for generation
+        gen_root = Path(settings.GENERATION_ARTIFACT_DIR)
         for candidate_path in [
+            gen_root / f"{gen_id}.patch",
+            gen_root / f"{gen_id}.diff",
             Path(f"agentforge-artifacts/generation/{gen_id}.patch"),
             Path(f"agentforge-artifacts/generation/{gen_id}.diff"),
-            Path(settings.GENERATION_ARTIFACT_DIR) / f"{gen_id}.patch",
         ]:
             if candidate_path.exists():
                 try:
@@ -729,7 +734,7 @@ class AutomaticRepairAdapter(WorkflowStageAdapter):
                     stage_input.context.artifacts.active_artifact_version = art_ver
                     stage_input.context.artifacts.active_evidence_digest = ev_digest
                 try:
-                    rep_dir = Path("agentforge-artifacts/repair")
+                    rep_dir = Path(settings.REPAIR_ARTIFACT_DIR)
                     rep_path = rep_dir / f"{repair_res.repair_id}.patch"
                     _write_patch_atomically(rep_path, repair_res.final_patch)
                     stage_input.context.shared_data["patch_path"] = str(rep_path)
