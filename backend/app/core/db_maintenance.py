@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from backend.app.core.config import is_forbidden_db_path
+
 _VALID_TABLE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _VALID_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 logger = logging.getLogger(__name__)
@@ -141,6 +143,10 @@ def backup_sqlite_database(
     expected_state_digest: str | None = None,
 ) -> dict[str, Any]:
     """Create an online WAL-consistent SQLite backup with SHA-256 verification."""
+    if is_forbidden_db_path(dest_db):
+        raise ValueError(
+            f"Refusing to overwrite protected application database: {dest_db}"
+        )
     src = source_db.resolve()
     dest = dest_db.resolve()
     if src == dest:
@@ -332,6 +338,10 @@ def restore_sqlite_database(
     require_manifest: bool = True,
 ) -> dict[str, Any]:
     """Restore a verified SQLite backup atomically to ``target_db``."""
+    if is_forbidden_db_path(target_db):
+        raise ValueError(
+            f"Refusing to overwrite protected application database: {target_db}"
+        )
     if backup_db.is_symlink() or target_db.is_symlink():
         raise ValueError("Symlink database paths are prohibited.")
     bak = backup_db.resolve()

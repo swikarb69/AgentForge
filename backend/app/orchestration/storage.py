@@ -292,9 +292,11 @@ class SqliteWorkflowStore(WorkflowStore):
         self._locks: dict[tuple[str, str], anyio.Lock] = {}
 
         if db_path is not None:
-            self.db_path = str(db_path)
+            raw_target = str(db_path)
+            self.db_path = raw_target
         else:
             url = database_url or settings.DATABASE_URL
+            raw_target = url
             if url.startswith("sqlite:///"):
                 self.db_path = url[len("sqlite:///") :]
             elif url.startswith("sqlite://"):
@@ -302,11 +304,12 @@ class SqliteWorkflowStore(WorkflowStore):
             else:
                 self.db_path = url
 
+        if is_forbidden_db_path(raw_target) or is_forbidden_db_path(self.db_path):
+            raise RuntimeError(
+                f"Refusing to open protected application database: {self.db_path}"
+            )
+
         if self.db_path != ":memory:":
-            if is_forbidden_db_path(self.db_path):
-                raise RuntimeError(
-                    f"Refusing to open protected application database: {self.db_path}"
-                )
             db_file = Path(self.db_path)
             db_file.parent.mkdir(parents=True, exist_ok=True)
 

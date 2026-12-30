@@ -4,7 +4,7 @@ import ipaddress
 import os
 from pathlib import Path
 from typing import Any, Self
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -57,12 +57,78 @@ def _validate_public_url(
     return errors
 
 
-def is_forbidden_db_path(resolved_path: str) -> bool:
-    """Return True if resolved_path points to an explicitly protected database."""
-    forbidden = os.environ.get("AGENTFORGE_FORBIDDEN_DB_PATH", "").strip()
-    if not forbidden or not resolved_path or resolved_path == ":memory:":
+def _is_dotenv_disabled() -> bool:
+    """Parse AGENTFORGE_DISABLE_DOTENV strictly without silently accepting typos."""
+    raw = os.environ.get("AGENTFORGE_DISABLE_DOTENV", "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
         return False
-    return Path(resolved_path).resolve() == Path(forbidden).resolve()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError(
+        "Invalid boolean value for AGENTFORGE_DISABLE_DOTENV: "
+        f"{raw!r}. Expected true/false/1/0/yes/no/on/off."
+    )
+
+
+def canonicalize_sqlite_target(raw_target: str | Path | None) -> str | None:
+    """Resolve a SQLite path/URL/file URI to a normalized canonical path without I/O."""
+    if raw_target is None:
+        return None
+    text = str(raw_target).strip()
+    if not text or text == ":memory:":
+        return None
+
+    is_uri = False
+    lowered = text.lower()
+    if lowered.startswith("sqlite:///"):
+        text = text[len("sqlite:///") :]
+        lowered = text.lower()
+        is_uri = lowered.startswith("file:") or "?" in text or "#" in text
+    elif lowered.startswith("sqlite://"):
+        text = text[len("sqlite://") :]
+        lowered = text.lower()
+        is_uri = lowered.startswith("file:") or "?" in text or "#" in text
+
+    if not text or text == ":memory:":
+        return None
+
+    if text.lower().startswith("file:"):
+        is_uri = True
+        parsed = urlsplit(text)
+        path_part = unquote(parsed.path)
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            path_part = f"//{parsed.netloc}{path_part}"
+        text = path_part
+    elif is_uri:
+        text = unquote(text.split("#", 1)[0].split("?", 1)[0])
+
+    if not text or text == ":memory:":
+        return None
+
+    if (
+        os.name == "nt"
+        and len(text) >= 3
+        and text[0] in ("/", "\\")
+        and text[1].isalpha()
+        and text[2] == ":"
+    ):
+        text = text[1:]
+
+    expanded = os.path.expanduser(text)
+    resolved = Path(expanded).resolve(strict=False)
+    return os.path.normcase(os.path.realpath(resolved))
+
+
+def is_forbidden_db_path(resolved_path: str | Path) -> bool:
+    """Return True if resolved_path canonicalizes to the protected DB path."""
+    forbidden_raw = os.environ.get("AGENTFORGE_FORBIDDEN_DB_PATH", "").strip()
+    if not forbidden_raw:
+        return False
+    canon_forbidden = canonicalize_sqlite_target(forbidden_raw)
+    canon_candidate = canonicalize_sqlite_target(resolved_path)
+    if canon_forbidden is None or canon_candidate is None:
+        return False
+    return canon_candidate == canon_forbidden
 
 
 class Settings(BaseSettings):
@@ -76,10 +142,7 @@ class Settings(BaseSettings):
     )
 
     def __init__(self, **values: Any) -> None:
-        disable_dotenv = os.environ.get(
-            "AGENTFORGE_DISABLE_DOTENV", ""
-        ).strip().lower() in ("1", "true", "yes")
-        if disable_dotenv and "_env_file" not in values:
+        if _is_dotenv_disabled() and "_env_file" not in values:
             values["_env_file"] = None
         super().__init__(**values)
 

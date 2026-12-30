@@ -162,8 +162,45 @@ def _persist_stage_artifact(
     return stored.artifact_id, stored.artifact_version, stored.evidence_digest
 
 
-def _write_patch_atomically(target_path: Path, patch_content: str) -> Path:
+def _safe_artifact_file_path(root_dir: Path, artifact_id: str, ext: str) -> Path:
+    """Resolve a single-segment artifact file strictly inside ``root_dir``."""
+    clean_id = artifact_id.strip()
+    if (
+        not clean_id
+        or "\x00" in clean_id
+        or "/" in clean_id
+        or "\\" in clean_id
+        or ":" in clean_id
+        or ".." in Path(clean_id).parts
+        or clean_id in (".", "..")
+    ):
+        raise ValueError(f"Unsafe artifact identifier rejected: {artifact_id!r}")
+    root_resolved = root_dir.resolve()
+    candidate = root_dir / f"{clean_id}{ext}"
+    if candidate.is_symlink():
+        raise ValueError(f"Symlink artifact path rejected: {candidate}")
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root_resolved) or resolved.parent != root_resolved:
+        raise ValueError(f"Artifact path escapes authorized directory: {candidate}")
+    return candidate
+
+
+def _write_patch_atomically(
+    target_path: Path, patch_content: str, *, authorized_root: Path | None = None
+) -> Path:
     """Atomically persist patch bytes without modifying existing file until complete."""
+    if authorized_root is not None:
+        root_resolved = authorized_root.resolve()
+        if target_path.is_symlink():
+            raise ValueError(f"Symlink artifact path rejected: {target_path}")
+        resolved_target = target_path.resolve()
+        if (
+            not resolved_target.is_relative_to(root_resolved)
+            or resolved_target.parent != root_resolved
+        ):
+            raise ValueError(
+                f"Artifact write path escapes authorized root: {target_path}"
+            )
     target_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target_path.stem}.",
@@ -226,14 +263,14 @@ def _resolve_active_patch(
         if repair_res and getattr(repair_res, "final_patch", None):
             return str(repair_res.final_patch)
 
-        # Check disk artifacts for repair
+        # Check disk artifacts for repair inside configured REPAIR_ARTIFACT_DIR
         repair_root = Path(settings.REPAIR_ARTIFACT_DIR)
-        for candidate_path in [
-            repair_root / f"{repair_id}.patch",
-            repair_root / f"{repair_id}.diff",
-            Path(f"agentforge-artifacts/repair/{repair_id}.patch"),
-            Path(f"agentforge-artifacts/repair/{repair_id}.diff"),
-        ]:
+        for ext in (".patch", ".diff"):
+            try:
+                candidate_path = _safe_artifact_file_path(repair_root, repair_id, ext)
+            except ValueError as exc:
+                logger.warning("Rejected unsafe repair artifact path: %s", exc)
+                continue
             if candidate_path.exists():
                 try:
                     return candidate_path.read_text(encoding="utf-8")
@@ -251,14 +288,14 @@ def _resolve_active_patch(
         if gen_res and getattr(gen_res, "patch_content", None):
             return str(gen_res.patch_content)
 
-        # Check disk artifacts for generation
+        # Check disk artifacts for generation inside configured GENERATION_ARTIFACT_DIR
         gen_root = Path(settings.GENERATION_ARTIFACT_DIR)
-        for candidate_path in [
-            gen_root / f"{gen_id}.patch",
-            gen_root / f"{gen_id}.diff",
-            Path(f"agentforge-artifacts/generation/{gen_id}.patch"),
-            Path(f"agentforge-artifacts/generation/{gen_id}.diff"),
-        ]:
+        for ext in (".patch", ".diff"):
+            try:
+                candidate_path = _safe_artifact_file_path(gen_root, gen_id, ext)
+            except ValueError as exc:
+                logger.warning("Rejected unsafe generation artifact path: %s", exc)
+                continue
             if candidate_path.exists():
                 try:
                     return candidate_path.read_text(encoding="utf-8")
@@ -735,8 +772,12 @@ class AutomaticRepairAdapter(WorkflowStageAdapter):
                     stage_input.context.artifacts.active_evidence_digest = ev_digest
                 try:
                     rep_dir = Path(settings.REPAIR_ARTIFACT_DIR)
-                    rep_path = rep_dir / f"{repair_res.repair_id}.patch"
-                    _write_patch_atomically(rep_path, repair_res.final_patch)
+                    rep_path = _safe_artifact_file_path(
+                        rep_dir, repair_res.repair_id, ".patch"
+                    )
+                    _write_patch_atomically(
+                        rep_path, repair_res.final_patch, authorized_root=rep_dir
+                    )
                     stage_input.context.shared_data["patch_path"] = str(rep_path)
                 except Exception as exc:
                     logger.warning("Failed saving repair patch artifact: %s", exc)

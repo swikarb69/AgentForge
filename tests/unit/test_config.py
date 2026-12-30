@@ -316,29 +316,137 @@ def test_production_proxy_trust_validation_positive_and_negative() -> None:
 def test_dotenv_disable_and_forbidden_db_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify AGENTFORGE_DISABLE_DOTENV and forbidden DB guard fail closed."""
-    from backend.app.approval.artifact_vault import resolve_vault_db_path
+    """Verify AGENTFORGE_DISABLE_DOTENV edge cases and forbidden DB path guards."""
+    import sqlite3
+    import subprocess
+    import sys
+
+    from backend.app.approval.artifact_vault import (
+        SqliteArtifactVault,
+        resolve_vault_db_path,
+    )
     from backend.app.approval.exceptions import ArtifactVaultError
-    from backend.app.core.config import is_forbidden_db_path
+    from backend.app.approval.governance_store import SqliteGovernanceStore
+    from backend.app.approval.identity_store import SqliteIdentityStore
+    from backend.app.core.config import (
+        canonicalize_sqlite_target,
+        is_forbidden_db_path,
+        settings,
+    )
+    from backend.app.core.db_maintenance import (
+        backup_sqlite_database,
+        restore_sqlite_database,
+    )
+    from backend.app.core.rate_limit import SqliteRateLimitStore
     from backend.app.orchestration.storage import SqliteWorkflowStore
 
-    dotenv_dir = tmp_path / "env_probe"
+    dotenv_dir = tmp_path / "env probe"
     dotenv_dir.mkdir()
-    (dotenv_dir / ".env").write_text("AI_PROVIDER=gemini\n", encoding="utf-8")
+    (dotenv_dir / ".env").write_text(
+        "AI_PROVIDER=gemini\nGEMINI_API_KEY=fake-dotenv-val\n", encoding="utf-8"
+    )
     monkeypatch.chdir(dotenv_dir)
     monkeypatch.delenv("AI_PROVIDER", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    # 1. Absent & falsy boolean semantics keep .env loading
+    monkeypatch.delenv("AGENTFORGE_DISABLE_DOTENV", raising=False)
+    assert Settings().AI_PROVIDER == "gemini"
+    for falsy in ("", "0", "false", "False", "no", "off"):
+        monkeypatch.setenv("AGENTFORGE_DISABLE_DOTENV", falsy)
+        cfg = Settings()
+        assert cfg.AI_PROVIDER == "gemini"
+
+    # 2. Truthy boolean semantics disable .env while preserving explicit env vars
+    for truthy in ("1", "true", "TRUE", "yes", "on"):
+        monkeypatch.setenv("AGENTFORGE_DISABLE_DOTENV", truthy)
+        cfg = Settings()
+        assert cfg.AI_PROVIDER == "mock"
+        assert cfg.GEMINI_API_KEY is None
+
+    monkeypatch.setenv("AI_PROVIDER", "openai")
+    assert Settings().AI_PROVIDER == "openai"
+    monkeypatch.delenv("AI_PROVIDER", raising=False)
+
+    # 3. Invalid non-boolean values fail closed
+    for bad in ("maybe", "tru", "invalid"):
+        monkeypatch.setenv("AGENTFORGE_DISABLE_DOTENV", bad)
+        with pytest.raises(ValueError, match="AGENTFORGE_DISABLE_DOTENV"):
+            Settings()
+
+    # 4. Child subprocess inherits AGENTFORGE_DISABLE_DOTENV without reading .env
     monkeypatch.setenv("AGENTFORGE_DISABLE_DOTENV", "1")
-    isolated_cfg = Settings()
-    assert isolated_cfg.AI_PROVIDER == "mock"
+    child_env = os.environ.copy()
+    child_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    proc = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-c",
+            (
+                "from backend.app.core.config import settings; "
+                "assert settings.AI_PROVIDER == 'mock'; "
+                "assert settings.GEMINI_API_KEY is None"
+            ),
+        ],
+        cwd=str(dotenv_dir),
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
 
-    monkeypatch.setenv("AGENTFORGE_DISABLE_DOTENV", "0")
-    loaded_cfg = Settings()
-    assert loaded_cfg.AI_PROVIDER == "gemini"
-
-    protected_db = tmp_path / "protected_app.db"
+    # 5. Canonical forbidden DB path guard across aliases, URIs, and stores
+    protected_db = tmp_path / "env probe" / "protected app.db"
     monkeypatch.setenv("AGENTFORGE_FORBIDDEN_DB_PATH", str(protected_db))
-    assert is_forbidden_db_path(str(protected_db)) is True
+    monkeypatch.setenv("RATE_LIMIT_DB_PATH", "")
+
+    posix_uri = protected_db.resolve().as_uri()
+    aliases = [
+        str(protected_db),
+        "./protected app.db",
+        "../env probe/protected app.db",
+        str(protected_db).replace("\\", "/"),
+        f"file:{protected_db.name}?mode=rw",
+        f"{posix_uri}?mode=rw#frag",
+        f"sqlite:///{protected_db.as_posix()}",
+        f"sqlite:///{protected_db.as_posix()}?mode=rw",
+        f"sqlite:////{protected_db.as_posix().lstrip('/')}?cache=shared",
+    ]
+    if os.name == "nt":
+        aliases.append(str(protected_db).upper())
+
+    for alias in aliases:
+        assert is_forbidden_db_path(alias) is True, f"Bypassed guard: {alias}"
+        with pytest.raises(ArtifactVaultError, match="protected application database"):
+            resolve_vault_db_path(alias)
+        with pytest.raises(RuntimeError, match="protected application database"):
+            SqliteWorkflowStore(database_url=alias)
+
+    assert not protected_db.exists(), "Guard must never create protected sentinel DB"
+    assert canonicalize_sqlite_target("file::memory:?cache=shared") is None
+    assert resolve_vault_db_path(":memory:") == ":memory:"
+
+    # Also verify stores, rate limiter, and backup/restore refuse sentinel target
+    with pytest.raises(ArtifactVaultError):
+        SqliteArtifactVault(db_path=protected_db)
+    with pytest.raises(ArtifactVaultError):
+        SqliteGovernanceStore(db_path=protected_db)
+    with pytest.raises(ArtifactVaultError):
+        SqliteIdentityStore(db_path=protected_db)
+    with pytest.raises(ArtifactVaultError):
+        SqliteRateLimitStore(db_path=protected_db)
+
+    src_db = tmp_path / "src.db"
+    sqlite3.connect(str(src_db)).close()
+    with pytest.raises(ValueError, match="protected application database"):
+        backup_sqlite_database(src_db, protected_db)
+    with pytest.raises(ValueError, match="protected application database"):
+        restore_sqlite_database(src_db, protected_db)
+
+    monkeypatch.setattr(settings, "STORAGE_BACKEND", "sqlite")
+    monkeypatch.setattr(
+        settings, "DATABASE_URL", f"sqlite:///{protected_db.as_posix()}"
+    )
     with pytest.raises(ArtifactVaultError, match="protected application database"):
-        resolve_vault_db_path(protected_db)
-    with pytest.raises(RuntimeError, match="protected application database"):
-        SqliteWorkflowStore(db_path=protected_db)
+        resolve_vault_db_path(None)

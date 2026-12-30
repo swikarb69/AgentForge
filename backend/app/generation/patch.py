@@ -102,10 +102,15 @@ class PatchBuilder:
 
     def __init__(
         self,
-        artifact_dir: str = settings.GENERATION_ARTIFACT_DIR,
+        artifact_dir: str | Path | None = None,
     ) -> None:
         """Initialize patch builder with configured artifact directory."""
-        self.artifact_dir = Path(artifact_dir)
+        resolved_dir = (
+            artifact_dir
+            if artifact_dir is not None
+            else settings.GENERATION_ARTIFACT_DIR
+        )
+        self.artifact_dir = Path(resolved_dir)
 
     def build_diff(
         self,
@@ -227,12 +232,34 @@ class PatchBuilder:
         import os
         import tempfile
 
+        clean_id = generation_id.strip()
+        if (
+            not clean_id
+            or "\x00" in clean_id
+            or "/" in clean_id
+            or "\\" in clean_id
+            or ":" in clean_id
+            or ".." in Path(clean_id).parts
+            or clean_id in (".", "..")
+        ):
+            raise ValueError(f"Unsafe generation artifact ID: {generation_id!r}")
+
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
-        artifact_path = self.artifact_dir / f"{generation_id}.patch"
+        root_resolved = self.artifact_dir.resolve()
+        artifact_path = (self.artifact_dir / f"{clean_id}.patch").resolve()
+        if (
+            not artifact_path.is_relative_to(root_resolved)
+            or artifact_path.parent != root_resolved
+            or artifact_path.is_symlink()
+        ):
+            raise ValueError(
+                "Generation artifact path escapes root or uses symlink: "
+                f"{artifact_path}"
+            )
         fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{generation_id}.",
+            prefix=f".{clean_id}.",
             suffix=".patch.tmp",
-            dir=str(self.artifact_dir),
+            dir=str(root_resolved),
         )
         try:
             with os.fdopen(fd, "wb") as handle:

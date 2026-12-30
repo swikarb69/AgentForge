@@ -133,6 +133,10 @@ def resolve_vault_db_path(db_path: str | Path | None = None) -> str:
 
     if settings.STORAGE_BACKEND == "sqlite" or settings.is_production:
         db_url = settings.DATABASE_URL
+        if is_forbidden_db_path(db_url):
+            raise ArtifactVaultError(
+                f"Refusing to open protected application database: {db_url}"
+            )
         if not db_url.startswith("sqlite:///"):
             raise ArtifactVaultError(
                 f"Unsupported DATABASE_URL for SQLite governance storage: {db_url}"

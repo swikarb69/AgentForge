@@ -565,7 +565,7 @@ def test_active_patch_fallback_resolution(
     gen_file.write_text("patch-from-generation-disk-file", encoding="utf-8")
     assert _resolve_active_patch(ctx3) == "patch-from-generation-disk-file"
 
-    # Tier 4: Empty string when nothing found
+    # Tier 4: Empty string when nothing found (and never cross-contaminates dirs)
     ctx4 = WorkflowContext(
         workflow_id="wf-p4",
         repository_id="repo4",
@@ -573,3 +573,31 @@ def test_active_patch_fallback_resolution(
         shared_data={},
     )
     assert _resolve_active_patch(ctx4) == ""
+
+    # Tier 5: Cross-directory isolation + PatchBuilder dynamic setting + traversal block
+    from backend.app.generation.patch import PatchBuilder
+    from backend.app.orchestration.adapters import _safe_artifact_file_path
+
+    # Repair ID present in generation_dir ONLY must NOT resolve as repair artifact
+    (gen_dir / "REP-CROSS.patch").write_text("wrong-dir", encoding="utf-8")
+    ctx5 = WorkflowContext(
+        workflow_id="wf-p5",
+        repository_id="repo5",
+        issue_reference="issue-5",
+        shared_data={},
+    )
+    ctx5.artifacts.repair_id = "REP-CROSS"
+    assert _resolve_active_patch(ctx5) == ""
+
+    # PatchBuilder picks up dynamic monkeypatched GENERATION_ARTIFACT_DIR
+    dyn_builder = PatchBuilder()
+    saved_gen = dyn_builder.save_artifact("GEN-DYN01", "diff --git a/x b/x\n")
+    assert saved_gen.parent == gen_dir.resolve()
+    assert saved_gen.read_text(encoding="utf-8") == "diff --git a/x b/x\n"
+
+    # Unsafe traversal artifact IDs fail closed
+    for bad_id in ("../escape", "sub/file", "sub\\file", "bad\x00id", ".."):
+        with pytest.raises(ValueError):
+            dyn_builder.save_artifact(bad_id, "x")
+        with pytest.raises(ValueError):
+            _safe_artifact_file_path(rep_dir, bad_id, ".patch")
