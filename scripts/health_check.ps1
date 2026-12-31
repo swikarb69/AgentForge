@@ -32,14 +32,56 @@ $feHealth = Invoke-LocalTlsProbe "$FrontendUrl/healthz"
 $apiHealth = Invoke-LocalTlsProbe "$TlsProxyUrl/api/v1/health"
 $apiReady = Invoke-LocalTlsProbe "$TlsProxyUrl/api/v1/ready"
 $kcOidc = Invoke-LocalTlsProbe "$KeycloakUrl/realms/agentforge/.well-known/openid-configuration"
+$apiMetrics = Invoke-LocalTlsProbe "$TlsProxyUrl/api/v1/metrics"
 $metricsProbe = Invoke-LocalTlsProbe "$TlsProxyUrl/api/v1/metrics/prometheus"
 
-# Host CPU / RAM / Disk telemetry
-$cpuLoad = [math]::Round((Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average, 1)
-$osMem = Get-CimInstance Win32_OperatingSystem
-$totalMemGB = [math]::Round($osMem.TotalVisibleMemorySize / 1MB, 2)
-$freeMemGB = [math]::Round($osMem.FreePhysicalMemory / 1MB, 2)
-$usedMemPct = [math]::Round((($osMem.TotalVisibleMemorySize - $osMem.FreePhysicalMemory) / $osMem.TotalVisibleMemorySize) * 100, 1)
+# Parse readiness payload cleanly to distinguish broker mode vs stale container CLI fallback
+$readyDetails = $null
+if ($apiReady.reachable) {
+    $readyRaw = & curl.exe -sS -k --max-time 5 "$TlsProxyUrl/api/v1/ready" 2>$null
+    if ($LASTEXITCODE -eq 0 -and $readyRaw) {
+        try {
+            $readyJson = $readyRaw | ConvertFrom-Json
+            $sandboxCheck = $readyJson.checks.docker_sandbox
+            $sandboxMode = $null
+            if ($sandboxCheck -and $sandboxCheck.details -and $sandboxCheck.details.PSObject.Properties["mode"]) {
+                $sandboxMode = $sandboxCheck.details.mode
+            }
+            $readyDetails = [pscustomobject]@{
+                ready = [bool]$readyJson.ready
+                docker_sandbox_status = if ($sandboxCheck) { $sandboxCheck.status } else { $null }
+                docker_sandbox_mode = $sandboxMode
+                oidc_checked = [bool]($readyJson.checks.PSObject.Properties["oidc"])
+            }
+        } catch {
+            $readyDetails = $null
+        }
+    }
+}
+
+# Host CPU / RAM / Disk telemetry (guarded against restricted CIM/WMI environments)
+$cpuLoad = $null
+$totalMemGB = 0
+$freeMemGB = 0
+$usedMemPct = $null
+try {
+    $cpuSamples = Get-CimInstance Win32_Processor -ErrorAction Stop
+    if ($cpuSamples) {
+        $avgCpu = ($cpuSamples | Measure-Object -Property LoadPercentage -Average).Average
+        if ($null -ne $avgCpu) {
+            $cpuLoad = [math]::Round($avgCpu, 1)
+        }
+    }
+    $osMem = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+    if ($osMem -and $osMem.TotalVisibleMemorySize -gt 0) {
+        $totalMemGB = [math]::Round($osMem.TotalVisibleMemorySize / 1MB, 2)
+        $freeMemGB = [math]::Round($osMem.FreePhysicalMemory / 1MB, 2)
+        $usedMemPct = [math]::Round((($osMem.TotalVisibleMemorySize - $osMem.FreePhysicalMemory) / $osMem.TotalVisibleMemorySize) * 100, 1)
+    }
+} catch {
+    $cpuLoad = $null
+    $usedMemPct = $null
+}
 
 $drives = [System.IO.DriveInfo]::GetDrives() | Where-Object {
     $_.IsReady -and $_.Name -in @("C:\", "D:\", "F:\")
@@ -98,7 +140,9 @@ $report = [pscustomobject]@{
         frontend_healthz = $feHealth
         api_health = $apiHealth
         api_ready = $apiReady
+        api_ready_details = $readyDetails
         keycloak_discovery = $kcOidc
+        api_metrics_probe = $apiMetrics
         prometheus_metrics_probe = $metricsProbe
     }
     host = [pscustomobject]@{
@@ -128,7 +172,11 @@ if ($Json) {
     Write-Output ("Frontend (/healthz)       : reachable={0} status={1}" -f $feHealth.reachable, $feHealth.status_code)
     Write-Output ("Backend (/api/v1/health)  : reachable={0} status={1}" -f $apiHealth.reachable, $apiHealth.status_code)
     Write-Output ("Readiness (/api/v1/ready) : reachable={0} status={1}" -f $apiReady.reachable, $apiReady.status_code)
+    if ($readyDetails) {
+        Write-Output ("  Sandbox Check           : status={0} mode={1} oidc_checked={2}" -f $readyDetails.docker_sandbox_status, $readyDetails.docker_sandbox_mode, $readyDetails.oidc_checked)
+    }
     Write-Output ("Keycloak OIDC Discovery   : reachable={0} status={1}" -f $kcOidc.reachable, $kcOidc.status_code)
+    Write-Output ("JSON Metrics Probe        : reachable={0} status={1}" -f $apiMetrics.reachable, $apiMetrics.status_code)
     Write-Output ("Prometheus Metrics Probe  : reachable={0} status={1}" -f $metricsProbe.reachable, $metricsProbe.status_code)
     Write-Output ("CPU Load                  : {0}% | RAM: {1}/{2} GB free ({3}% used)" -f $cpuLoad, $freeMemGB, $totalMemGB, $usedMemPct)
     $drives | Format-Table -AutoSize

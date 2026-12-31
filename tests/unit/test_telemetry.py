@@ -299,3 +299,86 @@ async def test_broker_lifespan_configures_json_redacting_logging(
         assert any(
             isinstance(h.formatter, StructuredJsonFormatter) for h in root.handlers
         )
+
+
+def test_readiness_production_uses_broker_without_local_docker_cli(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify production /api/v1/ready probes broker without Docker CLI."""
+    import httpx
+
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "HOST_EXECUTION_FALLBACK_ALLOWED", False)
+    monkeypatch.setattr(settings, "AUTO_MERGE_ALLOWED", False)
+    monkeypatch.setattr(settings, "DOCKER_CONTAINER_GATEKEEPER_ENFORCED", True)
+    monkeypatch.setattr(
+        settings, "EXECUTION_BROKER_URL", "http://execution-broker:8001"
+    )
+    monkeypatch.setattr(
+        settings, "EXECUTION_BROKER_AUTH_TOKEN", SecretStr("broker-prod-token")
+    )
+    monkeypatch.setattr(settings, "GENERATION_PROVIDER", "mock")
+    monkeypatch.setattr(settings, "AI_PROVIDER", "mock")
+    monkeypatch.setattr(settings, "OIDC_ENABLED", True)
+    monkeypatch.setattr(
+        settings, "OIDC_ISSUER_URL", "https://sso.example.com/realms/agentforge"
+    )
+    monkeypatch.setattr(settings, "OIDC_AUDIENCE", "agentforge-api")
+    monkeypatch.setattr(settings, "OIDC_ALLOW_INSECURE_HTTP", False)
+    monkeypatch.setattr(settings, "OIDC_WEB_CLIENT_SECRET", SecretStr("oidc-secret"))
+    monkeypatch.setattr(settings, "BFF_SESSION_ENABLED", True)
+    monkeypatch.setattr(settings, "BFF_COOKIE_SECURE", True)
+    monkeypatch.setattr(settings, "API_KEY_AUTH_ENABLED", False)
+    monkeypatch.setattr(
+        settings, "APP_PUBLIC_BASE_URL", "https://agentforge.example.com"
+    )
+    monkeypatch.setattr(settings, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setattr(settings, "RATE_LIMIT_FAIL_CLOSED", True)
+    monkeypatch.setattr(settings, "SECRET_KEY", SecretStr("prod-session-secret-123456"))
+    monkeypatch.setattr(settings, "RATE_LIMIT_TRUSTED_PROXIES", ["172.30.10.250/32"])
+    monkeypatch.setattr(settings, "TLS_PROXY_INTERNAL_IP", "172.30.10.250")
+    monkeypatch.setattr(settings, "CORS_ORIGINS", ["https://agentforge.example.com"])
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict[str, object]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    calls: list[str] = []
+
+    def _healthy_get(url: str, timeout: float = 3.0) -> _FakeResp:
+        calls.append(url)
+        return _FakeResp(200, {"status": "ok", "docker_available": True})
+
+    def _forbid_cli(*args: object, **kwargs: object) -> bool:
+        raise AssertionError("CLIDockerClient must not be used when broker is set")
+
+    monkeypatch.setattr(
+        "backend.app.execution.docker_runner.CLIDockerClient.is_available",
+        _forbid_cli,
+    )
+    monkeypatch.setattr(httpx, "get", _healthy_get)
+
+    ok_resp = client.get("/api/v1/ready")
+    assert ok_resp.status_code == 200
+    assert calls == ["http://execution-broker:8001/health"]
+    ok_data = ok_resp.json()
+    assert ok_data["ready"] is True
+    assert ok_data["checks"]["docker_sandbox"]["status"] == "ok"
+    assert ok_data["checks"]["docker_sandbox"]["details"]["mode"] == "broker"
+    assert ok_data["checks"]["oidc"]["status"] == "ok"
+
+    def _unhealthy_get(url: str, timeout: float = 3.0) -> _FakeResp:
+        return _FakeResp(503, {"detail": "Docker daemon is not responsive"})
+
+    monkeypatch.setattr(httpx, "get", _unhealthy_get)
+    bad_resp = client.get("/api/v1/ready")
+    assert bad_resp.status_code == 503
+    bad_data = bad_resp.json()
+    assert bad_data["ready"] is False
+    assert bad_data["checks"]["docker_sandbox"]["status"] == "unavailable"
+    assert bad_data["checks"]["docker_sandbox"]["details"]["mode"] == "broker"

@@ -16,6 +16,25 @@ $containers = foreach ($line in $containersRaw) {
     $name = $parts[0]
     $restarts = docker inspect -f "{{.RestartCount}}" $name 2>$null
     $health = docker inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}" $name 2>$null
+    $portBindingsRaw = docker inspect -f "{{json .HostConfig.PortBindings}}" $name 2>$null
+    $boundHostPorts = @()
+    $hasWildcardHostPort = $false
+    if ($portBindingsRaw -and $portBindingsRaw -ne "{}" -and $portBindingsRaw -ne "null") {
+        try {
+            $pbObj = $portBindingsRaw | ConvertFrom-Json
+            foreach ($prop in $pbObj.PSObject.Properties) {
+                foreach ($binding in @($prop.Value)) {
+                    $hostIp = if ($binding.HostIp) { $binding.HostIp } else { "0.0.0.0" }
+                    $boundHostPorts += "$($hostIp):$($binding.HostPort)->$($prop.Name)"
+                    if ($binding.HostIp -in @("", "0.0.0.0", "::")) {
+                        $hasWildcardHostPort = $true
+                    }
+                }
+            }
+        } catch {
+            $boundHostPorts = @($portBindingsRaw)
+        }
+    }
     [pscustomobject]@{
         name = $name
         image = $parts[1]
@@ -24,6 +43,8 @@ $containers = foreach ($line in $containersRaw) {
         health = $health
         restart_count = [int]$restarts
         ports = $parts[4]
+        host_port_bindings = @($boundHostPorts)
+        has_wildcard_host_port = $hasWildcardHostPort
     }
 }
 
@@ -68,7 +89,7 @@ if ($Json) {
     $audit | ConvertTo-Json -Depth 5
 } else {
     Write-Output "=== AGENTFORGE DOCKER READ-ONLY HEALTH AUDIT ==="
-    $containers | Select-Object name, state, health, restart_count, ports | Format-Table -AutoSize
+    $containers | Select-Object name, state, health, restart_count, has_wildcard_host_port, host_port_bindings | Format-Table -AutoSize
     Write-Output "Network Isolation Check:"
     $netAudit | Format-Table -AutoSize
     Write-Output "Execution Broker Auth Env Configured: $brokerTokenConfigured"
