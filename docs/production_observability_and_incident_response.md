@@ -4,7 +4,7 @@
 **Companion Runbooks:** [monitoring_and_maintenance_runbook.md](monitoring_and_maintenance_runbook.md), [security_operations_runbook.md](security_operations_runbook.md)
 
 > [!IMPORTANT]
-> **Implemented vs. Target Boundary:** AgentForge currently implements secret-scrubbing structured JSON logging (`logging_config.py`), request correlation IDs, HTTP health/readiness probes, and an authenticated JSON snapshot endpoint (`GET /api/v1/metrics`). Prometheus `/metrics` exposition, OpenTelemetry exporters, external log shipping, dashboards, and automated alert routing are **NOT_IMPLEMENTED** in the repository and must be provisioned externally.
+> **Implemented vs. Target Boundary:** AgentForge implements secret-scrubbing structured JSON logging (`logging_config.py`), request correlation IDs, HTTP health/readiness probes, authenticated JSON & Prometheus metrics (`GET /api/v1/metrics` and `GET /api/v1/metrics/prometheus`), and Prometheus scrape/alert templates (`deploy/monitoring/prometheus.yml`, `deploy/monitoring/prometheus-alerts.yml`). Live Prometheus/Alertmanager servers, OpenTelemetry exporters, external log shipping, dashboards, and external alert routing are **EXTERNAL_DEPENDENCIES** and must be provisioned and tested on the target host.
 
 ---
 
