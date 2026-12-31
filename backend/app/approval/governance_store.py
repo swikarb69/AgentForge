@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -76,7 +77,7 @@ def _pid_is_alive(pid: int) -> bool:
     """Return True if an OS process with ``pid`` appears alive."""
     if pid <= 0:
         return False
-    if os.name == "nt":
+    if sys.platform == "win32":
         windll = getattr(ctypes, "windll", None)
         if windll is None:
             return True
@@ -105,7 +106,7 @@ def _process_start_token(pid: int) -> int | None:
     """Return OS process creation-time token to distinguish PID reuse."""
     if pid <= 0:
         return None
-    if os.name == "nt":
+    if sys.platform == "win32":
         windll = getattr(ctypes, "windll", None)
         if windll is None:
             return None

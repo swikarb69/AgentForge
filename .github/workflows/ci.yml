@@ -346,6 +346,11 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Install Validation Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install PyYAML==6.0.3
+
       - name: Validate Docker Compose Configurations
         env:
           API_KEY: ci-placeholder-api-key
