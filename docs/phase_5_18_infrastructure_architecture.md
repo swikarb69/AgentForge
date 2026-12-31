@@ -1,104 +1,88 @@
-# Phase 5.18 — Production Infrastructure Architecture & Region Design
+# Phase 5.18-Z — Zero-Cost HP EliteBook Architecture & Public Demo Strategy
 
-- **Repository:** `D:\00. GITHUB\AgentForge` (`main` at `9af94ea2b80752bd554eb8e95976314d628318b4`)
-- **Authoritative Baseline Docs Preserved:** [production_infrastructure_blueprint.md](production_infrastructure_blueprint.md), [external_identity_and_database_architecture.md](external_identity_and_database_architecture.md), [production_backup_and_disaster_recovery.md](production_backup_and_disaster_recovery.md)
-
----
-
-## 1. Region Selection & Geographic Separation
-
-| Region Criterion | US-Primary Option (`NYC3`/`NYC1` DO or `ash` Hetzner + US-East B2/EU-B2) | EU-Primary Option (`FRA1` DO or `fsn1`/`hel1` Hetzner + EU-Central B2) |
-|---|---|---|
-| **Target User Residency** | North America / low-latency US East (`~15–45ms` RTT) | EU / GDPR strict residency (`~10–35ms` EU RTT) |
-| **Provider Service Availability** | Full Droplet + Managed PostgreSQL + VPC + Cloud Firewall | Full Droplet + Managed PostgreSQL (`FRA1`) / Hetzner `fsn1` full lineup |
-| **External Keycloak & PG Co-Location** | Managed PG & Keycloak hosted in **same metro VPC** (`<2ms` PG RTT; zero cross-region DB latency) | Same metro VPC (`FRA1` / `fsn1`) |
-| **Off-Site Backup Geographic Separation** | **Backblaze B2** bucket in distinct region (`us-west-004` vs compute `NYC3`, or `eu-central-003`) | **Backblaze B2** in `eu-central-003` (if strict GDPR) or separate EU availability zone/region |
-| **Latency to GitHub & Gemini APIs** | Optimal US East routing (`api.github.com`, `generativelanguage.googleapis.com`) | Low EU routing with predictable TLS RTT |
-
-**Default Region Recommendation (pending user residency preference):** **DigitalOcean `NYC3`** (or **`FRA1`** for EU GDPR residency) for application VPS + Private VPC Managed PostgreSQL, paired with cross-region **Backblaze B2 (`us-west` or `eu-central`)** for off-site Object-Lock `.afbak` DR bundles.
+- **Repository:** `D:\00. GITHUB\AgentForge` (`main` at `f4399c164444183fe8d0f0adf193835769707013`)
+- **Primary Host:** Existing **HP EliteBook** (`AMD Ryzen 7 8840HS`, `8` cores / `16` threads, `31.28 GB` physical RAM, Windows 11, WSL2 `Ubuntu`, Docker Desktop)
+- **Local Drive Inventory Observed (`2026-12-31`):** `C:\` (`355.80 GB` total / **`46.00 GB` free**), `D:\` (`36.51 GB` total / `23.39 GB` free), `E:\` (`9.77 GB` total / `6.47 GB` free), `F:\` (`31.00 GB` total / `18.89 GB` free).
 
 ---
 
-## 2. Logical & Physical Production Topology
+## 1. Zero-Cost Local Host Topology (`$0 / Month`)
 
 ```mermaid
 flowchart TB
-    Internet["Internet Users & Webhook/API Callers"]
-    CF["Authoritative DNS + CAA (Cloudflare, DNS-only A/AAAA to Edge)"]
-    ACME["Trusted Public CA (Let's Encrypt / ACME)"]
+    Browser["Local Browser (https://127.0.0.1:3443) or Optional Ephemeral Quick Tunnel"]
 
-    subgraph Edge["Public Host Ingress (UFW: ONLY 443/tcp Public)"]
-        TLS["agentforge-tls-proxy (nginx:1.27-alpine, UID 101, 172.30.10.250/32)"]
+    subgraph EliteBook["HP EliteBook (Ryzen 7 8840HS, 32 GB RAM, Windows 11 + WSL2 Docker Desktop)"]
+        subgraph LoopbackIngress["Host Loopback Bindings (127.0.0.1 ONLY — UFW/Defender Blocked Externally)"]
+            TLS["agentforge-tls-proxy (nginx:1.27-alpine, UID 101, 127.0.0.1:3443->443)"]
+        end
+
+        subgraph InternalNet["agentforge-internal (Docker internal: true, 172.30.10.0/24)"]
+            FE["agentforge-frontend (nginx-unprivileged UID 101, script-src 'self', :8080)"]
+            BE["agentforge-app (FastAPI app-runtime UID 10001, SQLite replicas=1, :8000)"]
+            BR["agentforge-execution-broker (UID 10001, :8001)"]
+            KC["agentforge-keycloak-iso (Keycloak 26.1.4 HTTPS :8443, loopback 127.0.0.1:18445)"]
+            KCPG["agentforge-kc-postgres-iso (postgres:16.8-alpine, internal :5432 ONLY)"]
+            MON["Optional Local Prometheus / Grafana OSS (127.0.0.1:9090/:3001)"]
+        end
+
+        subgraph BrokerNet["broker-internal (internal: true)"]
+            DP["agentforge-docker-proxy (socket :ro, :2375)"]
+            SBX["agentforge-sandbox (--network none, cgroup capped)"]
+        end
+
+        subgraph DiskStorage["Local Persistent Volumes & Encrypted DR Copies"]
+            VOL["Docker Volumes: agentforge-storage (SQLite WAL), agentforge-artifacts (.patch), keycloak-pg"]
+            DR["Local DR Backups: scripts/dr_backup.py (AES-256-GCM .afbak -> D:\\ & F:\\ + USB Drive)"]
+        end
     end
 
-    subgraph InternalNet["Docker Internal Network: agentforge-internal (172.30.10.0/24, internal: true)"]
-        FE["agentforge-frontend (nginx-unprivileged UID 101, strict script-src 'self', port 8080)"]
-        BE["agentforge-app (FastAPI app-runtime UID 10001, replicas=1, port 8000)"]
-        BR["execution-broker (broker-runtime UID 10001, port 8001)"]
-    end
+    ExtGemini["Optional Gemini Free Tier (No Card, Hard 429 Cap, Non-Sensitive Prompts Only)"]
 
-    subgraph BrokerNet["Docker Internal Network: broker-internal (internal: true)"]
-        DP["docker-proxy (socket :ro, UID restricted, port 2375)"]
-        SBX["agentforge-sandbox (--network none, sandboxuser, cgroup capped)"]
-    end
-
-    subgraph StorageHost["Host Encrypted Storage (NVMe Volume, 0600/0700)"]
-        SQLite["agentforge.db (WAL SQLite: governance, vault, identity, ACLs, sessions, rate limits)"]
-        Arts["agentforge-artifacts (.patch & evidence bundles)"]
-    end
-
-    subgraph ExternalIDP["External Identity & DB Tier (Private VPC / Outbound TLS 1.3)"]
-        KC["External Keycloak 26.x (`start` prod mode, HTTPS 443, mgmt 9000 internal-only)"]
-        KCPG["Managed PostgreSQL 16.8+ (`sslmode=verify-full`, automated PITR, Keycloak ONLY)"]
-        SMTP["Authenticated SMTP Relay (Keycloak verification/reset)"]
-    end
-
-    subgraph OpsDR["Operations & Off-Site Disaster Recovery"]
-        DR["scripts/dr_backup.py (AES-256-GCM .afbak) -> Backblaze B2 Object Lock"]
-        MON["Internal Prometheus + Alertmanager (`X-API-Key` scrape /api/v1/metrics/prometheus) + Central Logs"]
-    end
-
-    Internet -->|"HTTPS 443 TLS 1.2/1.3"| TLS
-    CF -.-> TLS
-    ACME -.-> TLS
+    Browser -->|"HTTPS + Strict CSP + HSTS"| TLS
     TLS -->|"/ (Static SPA)"| FE
     TLS -->|"/api/* (Direct API + X-Forwarded-For=$remote_addr)"| BE
-    BE --> SQLite
-    BE --> Arts
-    BE -->|"Bearer + HTTP"| BR
-    BR -->|"TCP 2375"| DP
+    BE --> VOL
+    BE -->|"Bearer HTTP"| BR
+    BR --> DP
     DP -.-> SBX
-    BE -->|"agentforge-egress HTTPS (OIDC/PKCE S256)"| KC
-    KC -->|"TLS verify-full 5432"| KCPG
-    KC -->|"STARTTLS/465"| SMTP
-    SQLite --> DR
-    Arts --> DR
-    KCPG -.->|"pg_dump -Fc"| DR
-    MON -->|"Private Scrape (No Public Exposure)"| BE
+    BE -->|"OIDC Discovery / Token Exchange"| KC
+    KC --> KCPG
+    BE -.->|"Optional Outbound HTTPS (or AI_PROVIDER=mock)"| ExtGemini
+    VOL --> DR
 ```
 
 ---
 
-## 3. CRITICAL PERSISTENCE REALITY — Single-Host SQLite vs. Keycloak PostgreSQL
+## 2. HP EliteBook Hardware, WSL2 & Operational Tradeoff Analysis
 
-> [!IMPORTANT]
-> **Architectural Honesty Constraint:** AgentForge's application state (`SqliteGovernanceStore`, `SqliteArtifactVault`, `SqliteIdentityStore`, `SqliteWorkflowStore`, `SqliteRateLimitStore`) **is currently implemented on local WAL-mode SQLite (`STORAGE_BACKEND=sqlite`)**, NOT PostgreSQL. **PostgreSQL `16.8+` in Phase 5.18 hosts Keycloak's identity database ONLY.**
-
-### Consequences for Scaling, Availability & Disaster Recovery
-1. **Single-Replica Enforcement (`replicas=1`):** Concurrent multi-host writers cannot safely share a network filesystem (NFS/EFS breaks SQLite POSIX `fcntl` advisory locks and WAL shared memory). AgentForge **MUST** run `1` API container pinned to local host NVMe storage (`agentforge-storage`) with single `uvicorn` worker semantics as designed.
-2. **High Availability Boundary:** Zero-downtime active-active horizontal scaling of `agentforge-app` is **not supported** until a future dedicated PostgreSQL + S3-backed vault persistence refactor (`G-DB-03`) is engineered and tested. Availability rests on **active host health monitoring + automated host restart + tested `<30m` / `<2h` DR restore**.
-3. **Coordinated Point-in-Time DR:** Because `agentforge.db` references external `.patch` files under `ARTIFACT_DIR`, and `bff_sessions` / `external_identities` reference Keycloak `(issuer, subject)`, backups must coordinate **SQLite + `ARTIFACT_DIR` + Keycloak `pg_dump`** (`scripts/dr_backup.py`) and restore Keycloak PG before `agentforge-app` serves live logins.
+| Dimension | Measured Host State & Zero-Cost Assessment | Operational Rule / Mitigation |
+|---|---|---|
+| **Compute & Memory** | Ryzen 7 `8840HS` (`16` threads) + `31.28 GB` RAM comfortably runs all `7` AgentForge containers + local Prometheus/Grafana OSS (`~4–6 GB` active container footprint, >20 GB headroom) | Cap WSL2 memory (optional `.wslconfig` `memory=12GB`–`16GB`) only if user authorizes host config tweaks; keep existing defaults untouched now |
+| **Disk Capacity (`C:\` WSL2 Pressure)** | `D:\` (`23.39 GB` free) hosts repo; **Docker Desktop `ext4.vhdx` lives on `C:\` (`46.00 GB` free)** | Monitor `C:\` free space closely; clean **unused build cache (`docker builder prune`) ONLY manually** when safe, NEVER run `docker volume prune` |
+| **Thermal, Power & Sleep Availability** | **CRITICAL LIMITATION:** Laptop sleep, hibernation, lid close, reboot, Windows Update restart, battery exhaustion, or home Wi-Fi/ISP outage **immediately takes AgentForge & any active tunnel offline** | **Do NOT represent this laptop as 24/7 enterprise HA hosting.** Keep plugged in on AC power with High/Balanced power plan during active demo sessions |
+| **Persistence Architecture** | AgentForge governance, vault, identity/ACLs, BFF sessions & rate limits remain **WAL-mode SQLite (`replicas=1`)**. Keycloak uses local Docker `postgres:16.8-alpine` (`agentforge-kc-postgres-iso`) inside private bridge network | Zero cloud DB dependency, zero network storage locking risks; preserve all existing containers & volumes |
+| **Restart Recovery** | Containers configured with `restart: unless-stopped` recover automatically once Docker Desktop & WSL2 start after host boot | Windows OS reboot requires user sign-in (or Docker Desktop auto-start) before containers come back online |
 
 ---
 
-## 4. Domain, DNS & TLS Lifecycle Policy
+## 3. Zero-Cost Public Demonstration & OIDC Feasibility Assessment
 
-- **DNS Records (Cloudflare DNS-only `"Grey Cloud"` initially so TLS terminates directly at `tls-proxy` and `X-Forwarded-For=$remote_addr` remains accurate; see `BLK-HIGH-05`):**
-  - `A`: `app.<domain>` -> Production VPS IPv4
-  - `AAAA`: `app.<domain>` -> Production VPS IPv6 (if enabled)
-  - `A` / `AAAA`: `sso.<domain>` -> External Keycloak HTTPS endpoint IP (separate origin/subdomain!)
-  - `CAA`: `0 issue "letsencrypt.org"` (plus `0 iodef "mailto:security@<domain>"`)
-  - **TTL Strategy:** `60s` during pre-cutover & cutover window -> raise to `300s`–`3600s` post-stabilization.
-- **ACME Issuance & UID `101` Safe Renewal:**
-  - Host `certbot` (DNS-01 via scoped Cloudflare API token so port `80` never needs public ingress, OR HTTP-01 during issuance) copies/symlinks dereferenced regular cert/key files into `/etc/agentforge/tls/` with `tls.crt` `0644 root:101` and `tls.key` `0640 root:101` (readable by non-root `nginx` UID `101`, never world-readable).
-  - Deploy hook runs `docker exec agentforge-tls-proxy nginx -t` (or reload/recreate `tls-proxy`), preserves strict `script-src 'self'` CSP in `agentforge-tls.conf.template` and `security-headers-tls.conf` (HSTS 1 year + `DENY` + `nosniff`), and triggers expiry alerts `<14d` / `<7d`.
+### 3.1 Cloudflare Quick Tunnels (`developers.cloudflare.com/tunnel/get-started/quick-tunnels/`)
+- **Status on Host:** `cloudflared` CLI is **NOT installed** (`Get-Command cloudflared` returned missing); zero tunnel active today.
+- **Verified Rules & Technical Constraints:** `$0`, **no account**, **no card**, `200` concurrent request cap (`429`), **no Server-Sent Events (SSE)**, **no SLA**, URL (`https://<random>.trycloudflare.com`) regenerates randomly on every start, and dies when the `cloudflared` process exits or laptop sleeps.
+
+### 3.2 OIDC/BFF Feasibility Verdict for Public Quick Tunnel Demo
+AgentForge's production BFF authentication enforces strict cryptographic origin & URI consistency:
+1. Browser initiates `/api/v1/auth/login` -> FastAPI redirects browser to **`OIDC_ISSUER_URL`** (`Keycloak`).
+2. Keycloak verifies exact `client_id=agentforge-web` **`redirectUris`** (`https://<APP_ORIGIN>/api/v1/auth/callback`) and **`webOrigins`**, then returns authorization `code` + PKCE challenge verification.
+3. FastAPI validates exact **`Origin` / `Host`**, **`APP_PUBLIC_BASE_URL`**, **`OIDC_REDIRECT_URI`**, and **`Secure; HttpOnly` BFF cookies**.
+
+**Critical Feasibility Finding:**
+- If an external remote user opens `https://<random-app>.trycloudflare.com`, **their browser MUST also reach Keycloak over HTTPS** (it cannot reach `127.0.0.1:18445` on your laptop unless proxied!).
+- Because Quick Tunnels issue a **brand-new ephemeral URL** on each start:
+  1. Either Keycloak `/realms/agentforge/...` is path-proxied safely behind `tls-proxy` on that single ephemeral `tls-proxy` tunnel (without ever exposing Keycloak `/admin` console!), OR a second ephemeral tunnel fronts Keycloak HTTPS and `.env`/realm config are dynamically re-rendered for both random hostnames at demo start;
+  2. **Whenever `cloudflared` restarts, the hostname changes**, invalidating any prior bookmarks, OIDC client config, and active BFF sessions.
+- **Authoritative Conclusion:**
+  - **Primary Supported Zero-Cost Deployment:** **Local HP EliteBook HTTPS (`https://127.0.0.1:3443` + `agentforge-keycloak-iso`)** — already running, **zero ephemeral URL churn**, full OIDC BFF + PKCE S256 + ACL + Broker + Gemini/Mock workflow verified!
+  - **Public Quick Tunnel Demo:** Strictly **CONDITIONAL / EPHEMERAL ONLY** — install `cloudflared` only if authorized, expose **exclusively** `tls-proxy` (`127.0.0.1:3443`, never `:8000`, `:8001`, `:2375`, `:5432`, or Keycloak `/admin`), prefer Cloudflare Access `--allowed-mail` PIN restriction where applicable, **execute a full live browser OIDC login + CSRF + logout verification against that exact session URL before sharing it**, and stop `cloudflared` immediately afterward.
