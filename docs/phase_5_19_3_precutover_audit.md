@@ -3,6 +3,7 @@
 - **Repository:** `D:\00. GITHUB\AgentForge` (`main`)
 - **Verified `HEAD` Entering Phase 0:** `4707c9660c8d94878d9bf894836846f527ae3c57` (`0` behind, `9` ahead of `origin/main` `9af94ea2b80752bd554eb8e95976314d628318b4`)
 - **Execution Mode:** Strictly read-only inspection (`0` container restarts, `0` DB changes, `0` network removals, `0` scheduled tasks, `0` pushes).
+- **Mandatory Cutover Plan Correction Addendum:** See [docs/phase_5_19_3_cutover_addendum.md](phase_5_19_3_cutover_addendum.md) (Keycloak suitability, `74a00dfdb54d` rollback snapshot requirement, Migration v5 transactionality, network dependency proof, HAProxy socket allowlist audit, WSL disk capacity, and exact numbered cutover/rollback steps).
 
 ---
 
