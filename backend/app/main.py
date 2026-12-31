@@ -39,6 +39,7 @@ from backend.app.core.telemetry import (
     ReadinessResponse,
     check_readiness,
     collect_metrics,
+    format_prometheus_metrics,
     record_auth_failure,
     record_authz_denial,
 )
@@ -64,7 +65,7 @@ PUBLIC_EXEMPT_PATHS: set[str] = {
 def _is_public_path(path: str) -> bool:
     """Return True if path is exempt from API authentication."""
     normalized = path.rstrip("/")
-    if normalized == "/api/v1/metrics":
+    if normalized in ("/api/v1/metrics", "/api/v1/metrics/prometheus"):
         return not settings.is_production or settings.PUBLIC_METRICS_ENABLED
     if normalized in PUBLIC_EXEMPT_PATHS or path in PUBLIC_EXEMPT_PATHS:
         return True
@@ -512,3 +513,17 @@ async def get_readiness(response: Response) -> ReadinessResponse:
 async def get_metrics() -> MetricsResponse:
     """Return runtime operational metrics."""
     return await collect_metrics()
+
+
+@app.get(
+    "/api/v1/metrics/prometheus",
+    summary="Prometheus Text Metrics",
+    tags=["System"],
+)
+async def get_prometheus_metrics() -> Response:
+    """Return runtime metrics formatted for Prometheus scraping."""
+    metrics = await collect_metrics()
+    return Response(
+        content=format_prometheus_metrics(metrics),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )

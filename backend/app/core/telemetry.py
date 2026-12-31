@@ -310,3 +310,52 @@ async def collect_metrics() -> MetricsResponse:
         system=sys_metrics,
         operations=ops_snapshot,
     )
+
+
+def format_prometheus_metrics(metrics: MetricsResponse) -> str:
+    """Render non-sensitive MetricsResponse counters in Prometheus text format."""
+    wf = metrics.workflows
+    ops = metrics.operations
+    lines = [
+        "# HELP agentforge_uptime_seconds Application uptime in seconds.",
+        "# TYPE agentforge_uptime_seconds gauge",
+        f"agentforge_uptime_seconds {metrics.system.uptime_seconds}",
+        "# HELP agentforge_workflows_total Total workflow runs stored.",
+        "# TYPE agentforge_workflows_total gauge",
+        f"agentforge_workflows_total {wf.total_workflows}",
+        "# HELP agentforge_workflows_active Currently active workflow runs.",
+        "# TYPE agentforge_workflows_active gauge",
+        f"agentforge_workflows_active {wf.active_workflows}",
+        "# HELP agentforge_workflows_completed Completed workflow runs.",
+        "# TYPE agentforge_workflows_completed gauge",
+        f"agentforge_workflows_completed {wf.completed_workflows}",
+        "# HELP agentforge_workflows_failed Failed workflow runs.",
+        "# TYPE agentforge_workflows_failed gauge",
+        f"agentforge_workflows_failed {wf.failed_workflows}",
+        "# HELP agentforge_workflows_paused Paused workflow runs.",
+        "# TYPE agentforge_workflows_paused gauge",
+        f"agentforge_workflows_paused {wf.paused_workflows}",
+        "# HELP agentforge_workflow_failure_rate_percentage "
+        "Workflow failure percentage.",
+        "# TYPE agentforge_workflow_failure_rate_percentage gauge",
+        f"agentforge_workflow_failure_rate_percentage {wf.failure_rate_percentage}",
+        "# HELP agentforge_auth_failures_total Failed authentication attempts.",
+        "# TYPE agentforge_auth_failures_total counter",
+        f"agentforge_auth_failures_total {ops.auth_failures}",
+        "# HELP agentforge_authz_denials_total Denied authorization checks.",
+        "# TYPE agentforge_authz_denials_total counter",
+        f"agentforge_authz_denials_total {ops.authz_denials}",
+        "# HELP agentforge_generation_successes_total Successful code generations.",
+        "# TYPE agentforge_generation_successes_total counter",
+        f"agentforge_generation_successes_total {ops.generation_successes}",
+        "# HELP agentforge_generation_failures_total Failed code generations.",
+        "# TYPE agentforge_generation_failures_total counter",
+        f"agentforge_generation_failures_total {ops.generation_failures}",
+        "# HELP agentforge_broker_failures_total Execution broker failures.",
+        "# TYPE agentforge_broker_failures_total counter",
+        f"agentforge_broker_failures_total {ops.broker_failures}",
+        "# HELP agentforge_rate_limit_rejections_total HTTP rate-limit rejections.",
+        "# TYPE agentforge_rate_limit_rejections_total counter",
+        f"agentforge_rate_limit_rejections_total {ops.rate_limit_rejections}",
+    ]
+    return "\n".join(lines) + "\n"

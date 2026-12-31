@@ -238,6 +238,41 @@ def test_production_metrics_requires_auth_unless_opted_in(client: TestClient) ->
 
         settings.PUBLIC_METRICS_ENABLED = True
         assert client.get("/api/v1/metrics").status_code == 200
+        assert client.get("/api/v1/metrics/prometheus").status_code == 200
+    finally:
+        settings.ENVIRONMENT = orig_env
+        settings.PUBLIC_METRICS_ENABLED = orig_pub_metrics
+        settings.API_KEY = orig_key
+        settings.API_KEY_AUTH_ENABLED = orig_auth
+
+
+def test_prometheus_metrics_endpoint_auth_and_format(client: TestClient) -> None:
+    """Verify Prometheus metrics exposition & fail-closed production auth."""
+    orig_env = settings.ENVIRONMENT
+    orig_pub_metrics = settings.PUBLIC_METRICS_ENABLED
+    orig_key = settings.API_KEY
+    orig_auth = settings.API_KEY_AUTH_ENABLED
+    try:
+        dev_resp = client.get("/api/v1/metrics/prometheus")
+        assert dev_resp.status_code == 200
+        assert "text/plain" in dev_resp.headers["content-type"]
+        body = dev_resp.text
+        assert "agentforge_workflows_total" in body
+        assert "agentforge_auth_failures_total" in body
+        assert "agentforge_broker_failures_total" in body
+
+        settings.ENVIRONMENT = "production"
+        settings.PUBLIC_METRICS_ENABLED = False
+        settings.API_KEY_AUTH_ENABLED = True
+        settings.API_KEY = SecretStr("prom-secret-token-value")
+
+        assert client.get("/api/v1/metrics/prometheus").status_code == 401
+        authed = client.get(
+            "/api/v1/metrics/prometheus",
+            headers={"X-API-Key": "prom-secret-token-value"},
+        )
+        assert authed.status_code == 200
+        assert "prom-secret-token-value" not in authed.text
     finally:
         settings.ENVIRONMENT = orig_env
         settings.PUBLIC_METRICS_ENABLED = orig_pub_metrics

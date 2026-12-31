@@ -1,0 +1,101 @@
+groups:
+  - name: agentforge-availability-and-security
+    rules:
+      - alert: AgentForgeBackendDown
+        expr: up{job="agentforge-app"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AgentForge backend metrics target unreachable"
+          description: "Prometheus cannot scrape agentforge-app /api/v1/metrics/prometheus for >1 minute."
+
+      - alert: AgentForgePublicEdgeUnavailable
+        expr: probe_success{job="blackbox-tls-edge"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AgentForge HTTPS health or readiness probe failing"
+          description: "Blackbox HTTP probe failed for {{ $labels.instance }}."
+
+      - alert: AgentForgeTLSCertificateExpiringSoon
+        expr: (probe_ssl_earliest_cert_expiry{job="blackbox-tls-edge"} - time()) < 14 * 86400
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TLS certificate expires within 14 days"
+          description: "Verify ACME renewal and UID 101 tls-proxy reload hook for {{ $labels.instance }}."
+
+      - alert: AgentForgeTLSCertificateCritical
+        expr: (probe_ssl_earliest_cert_expiry{job="blackbox-tls-edge"} - time()) < 7 * 86400
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TLS certificate expires within 7 days"
+          description: "Immediate TLS certificate renewal required for {{ $labels.instance }}."
+
+      - alert: AgentForgeExecutionBrokerFailures
+        expr: increase(agentforge_broker_failures_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Execution broker failures detected"
+          description: "One or more broker/sandbox execution or readiness failures recorded in the last 5 minutes."
+
+      - alert: AgentForgeAuthFailuresSpike
+        expr: increase(agentforge_auth_failures_total[5m]) > 25
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Spike in AgentForge authentication failures"
+          description: "Over 25 authentication failures detected in 5 minutes."
+
+      - alert: AgentForgeAuthzDenialsSpike
+        expr: increase(agentforge_authz_denials_total[5m]) > 20
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Spike in repository authorization denials"
+          description: "Over 20 authorization denials detected in 5 minutes."
+
+      - alert: AgentForgeRateLimitRejectionsSpike
+        expr: increase(agentforge_rate_limit_rejections_total[5m]) > 50
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated HTTP rate-limit rejections"
+          description: "Over 50 rate-limit denials recorded in 5 minutes; check abusive traffic or limiter DB health."
+
+      - alert: AgentForgeWorkflowFailureRateHigh
+        expr: agentforge_workflow_failure_rate_percentage > 25 and agentforge_workflows_total >= 4
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High workflow failure rate ({{ $value }}%)"
+          description: "Workflow failure percentage exceeded 25% across active runs."
+
+      - alert: AgentForgeHostDiskWarning
+        expr: (1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})) * 100 >= 75
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Production host disk usage >= 75%"
+          description: "Root volume disk utilization is above 75%."
+
+      - alert: AgentForgeHostDiskCritical
+        expr: (1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})) * 100 >= 85
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Production host disk usage >= 85%"
+          description: "Root volume disk utilization is critically high (>= 85%)."

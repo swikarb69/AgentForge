@@ -1,0 +1,45 @@
+# AgentForge Prometheus Scrape Configuration Template
+# Deploy on an internal monitoring host or private Docker network ONLY.
+# Never expose /api/v1/metrics or /api/v1/metrics/prometheus publicly without
+# an explicit authenticated scrape token (API_KEY / service bearer token).
+
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/prometheus-alerts.yml
+
+scrape_configs:
+  - job_name: "agentforge-app"
+    metrics_path: /api/v1/metrics/prometheus
+    scheme: http
+    # Mount the read-only AgentForge API key or service token (mode 0440 root:prometheus):
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/agentforge_metrics_token
+    static_configs:
+      - targets:
+          - "agentforge:8000"
+
+  - job_name: "node-exporter"
+    static_configs:
+      - targets:
+          - "node-exporter:9100"
+
+  - job_name: "blackbox-tls-edge"
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          # Replace with canonical production HTTPS domain:
+          - "https://app.example.com/healthz"
+          - "https://app.example.com/api/v1/ready"
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: "blackbox-exporter:9115"
