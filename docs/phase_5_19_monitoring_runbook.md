@@ -38,4 +38,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/health_check.ps1 -Js
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/docker_health_audit.ps1
 ```
 
-*Alerting Note:* Pure local OSS Prometheus + Alertmanager (`deploy/monitoring/`) evaluate rules cleanly at `$0`. External email/SMS alerting is excluded from `$0` guarantees (optional public `ntfy.sh` notifications must contain generic alert codes only, zero secrets/PII).
+*Alerting Note:* Pure local OSS Prometheus + Alertmanager evaluate rules (`deploy/monitoring/prometheus-alerts.yml`, including availability, TLS expiry, auth/rate-limit spikes, disk pressure, container restarts, backup staleness/verification, and restore failures) cleanly at `$0` once monitoring containers are authorized and started. External email/SMS alerting is excluded from `$0` guarantees (optional public `ntfy.sh` notifications must contain generic alert codes only, zero secrets/PII).
+
+## 4. Backup Task Manual Registration (`scripts/install_backup_task.ps1`)
+
+`scripts/install_backup_task.ps1` defaults to `-TargetMode LiveDocker`, targeting `scripts/live_docker_backup.py` (`agentforge-app` SQLite+WAL, artifacts, workspaces, and `agentforge-kc-postgres-iso` PostgreSQL) with `--key-file` (never passing raw secrets) and `IgnoreNew` overlap protection:
+
+```powershell
+# Inspect proposed task without registering:
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_backup_task.ps1 -PythonExe C:\Users\swika\anaconda3\python.exe -InspectOnly
+
+# Manual interactive registration (requires typing YES):
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_backup_task.ps1 -PythonExe C:\Users\swika\anaconda3\python.exe
+```
