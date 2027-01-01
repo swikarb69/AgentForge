@@ -1853,3 +1853,194 @@ def test_render_keycloak_realm_for_production_https() -> None:
             public_base_url="https://*.example.com",
             ssl_required="all",
         )
+
+
+def test_logout_origin_and_csrf_validation_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enforce Origin & CSRF consistently for anonymous and authenticated logout."""
+    idp = MockKeycloakIdp()
+    db_path = tmp_path / "logout_matrix.db"
+    vault = SqliteArtifactVault(db_path=db_path)
+    gov_store = SqliteGovernanceStore(db_path=db_path, vault=vault)
+    id_store = SqliteIdentityStore(db_path=db_path, vault=vault)
+    provider = ProductionIdentityProvider(
+        issuer_url=idp.issuer,
+        audience=TEST_AUDIENCE,
+        allowed_algorithms=["RS256"],
+        allowed_azp=[TEST_CLIENT_ID],
+        http_client=idp.async_client(),
+        identity_store=id_store,
+    )
+    svc = ApprovalService(
+        identity_provider=provider,
+        artifact_vault=vault,
+        governance_store=gov_store,
+        identity_store=id_store,
+        release_provider=MockReleaseProvider(),
+    )
+
+    monkeypatch.setattr(approval_routes, "approval_service", svc)
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "OIDC_ENABLED", True)
+    monkeypatch.setattr(settings, "OIDC_ISSUER_URL", idp.issuer)
+    monkeypatch.setattr(settings, "OIDC_AUDIENCE", TEST_AUDIENCE)
+    monkeypatch.setattr(settings, "OIDC_WEB_CLIENT_ID", TEST_CLIENT_ID)
+    monkeypatch.setattr(settings, "APP_PUBLIC_BASE_URL", "https://app.agentforge.test")
+    monkeypatch.setattr(settings, "CORS_ORIGINS", ["https://app.agentforge.test"])
+    monkeypatch.setattr(settings, "BFF_COOKIE_SECURE", False)
+    monkeypatch.setattr(settings, "API_KEY_AUTH_ENABLED", False)
+
+    # A. Anonymous logout matrix
+    anon = TestClient(app)
+
+    # A1. No session + untrusted Origin -> 403, zero audit records added
+    bad_orig = anon.post(
+        "/api/v1/auth/logout",
+        headers={"Origin": "https://evil.example.com"},
+    )
+    assert bad_orig.status_code == 403
+    assert id_store.list_audit_events(event_type="logout") == []
+
+    # A2. No session + malformed / blank / null / path Origins -> 403
+    for malformed in (
+        "",
+        "   ",
+        "null",
+        "not-a-url",
+        "javascript:alert(1)",
+        "https://app.agentforge.test/subpath",
+        "https://app.agentforge.test?q=1",
+        "https://user:pass@app.agentforge.test",
+    ):
+        r_bad = anon.post("/api/v1/auth/logout", headers={"Origin": malformed})
+        assert r_bad.status_code == 403, f"Expected 403 for Origin={malformed!r}"
+    assert id_store.list_audit_events(event_type="logout") == []
+
+    # A3. No session + trusted Origin -> 200 safe cookie clear, zero bogus logout audit
+    ok_anon_orig = anon.post(
+        "/api/v1/auth/logout",
+        headers={"Origin": "https://app.agentforge.test"},
+    )
+    assert ok_anon_orig.status_code == 200
+    assert ok_anon_orig.json()["logged_out"] is True
+    assert id_store.list_audit_events(event_type="logout") == []
+
+    # A4. No session + missing Origin (direct non-browser API semantics) -> 200 safe
+    ok_anon_missing = anon.post("/api/v1/auth/logout")
+    assert ok_anon_missing.status_code == 200
+    assert ok_anon_missing.json()["logged_out"] is True
+    assert id_store.list_audit_events(event_type="logout") == []
+
+    # A5. Unknown/stale session cookie + untrusted Origin -> 403; trusted Origin -> 200
+    unknown_client = TestClient(
+        app, cookies={settings.BFF_COOKIE_NAME: "stale-unknown-session"}
+    )
+    unknown_bad = unknown_client.post(
+        "/api/v1/auth/logout",
+        headers={"Origin": "https://evil.example.com"},
+    )
+    assert unknown_bad.status_code == 403
+    unknown_ok = unknown_client.post(
+        "/api/v1/auth/logout",
+        headers={"Origin": "https://app.agentforge.test"},
+    )
+    assert unknown_ok.status_code == 200
+    assert id_store.list_audit_events(event_type="logout") == []
+
+    # B & C. Authenticated logout matrix with real PKCE S256 BFF session
+    authed = TestClient(app)
+    login_resp = authed.get("/api/v1/auth/login", follow_redirects=False)
+    assert login_resp.status_code == 302
+    qs = parse_qs(urlparse(login_resp.headers["location"]).query)
+    access_tok = idp.sign_jwt(
+        idp.build_access_claims(sub="logout-user-1", roles=["user"])
+    )
+    id_tok = idp.sign_jwt(
+        {
+            "iss": idp.issuer,
+            "sub": "logout-user-1",
+            "aud": TEST_CLIENT_ID,
+            "nonce": qs["nonce"][0],
+            "exp": int(time.time()) + 300,
+            "iat": int(time.time()),
+        }
+    )
+    idp.next_token_response = {
+        "access_token": access_tok,
+        "id_token": id_tok,
+        "token_type": "Bearer",
+    }
+    cb_resp = authed.get(
+        "/api/v1/auth/callback",
+        params={"code": "auth-code-logout", "state": qs["state"][0]},
+        follow_redirects=False,
+    )
+    assert cb_resp.status_code == 302
+    session_val = authed.cookies[settings.BFF_COOKIE_NAME]
+    csrf_val = authed.cookies[settings.BFF_CSRF_COOKIE_NAME]
+    assert id_store.get_bff_session(session_val) is not None
+
+    # B1. Valid session + missing CSRF -> 403 and session remains intact
+    assert (
+        authed.post(
+            "/api/v1/auth/logout",
+            headers={"Origin": "https://app.agentforge.test"},
+        ).status_code
+        == 403
+    )
+    assert id_store.get_bff_session(session_val) is not None
+
+    # B2. Valid session + invalid CSRF -> 403 and session remains intact
+    assert (
+        authed.post(
+            "/api/v1/auth/logout",
+            headers={
+                "Origin": "https://app.agentforge.test",
+                "X-CSRF-Token": "wrong-csrf-token",
+            },
+        ).status_code
+        == 403
+    )
+    assert id_store.get_bff_session(session_val) is not None
+
+    # B3. Valid session + valid CSRF + untrusted Origin -> 403, session intact
+    assert (
+        authed.post(
+            "/api/v1/auth/logout",
+            headers={
+                "Origin": "https://evil.example.com",
+                "X-CSRF-Token": csrf_val,
+            },
+        ).status_code
+        == 403
+    )
+    assert id_store.get_bff_session(session_val) is not None
+
+    # B4. Valid session + trusted Origin + valid CSRF -> 200, invalidated & audited
+    ok_logout = authed.post(
+        "/api/v1/auth/logout",
+        headers={
+            "Origin": "https://app.agentforge.test",
+            "X-CSRF-Token": csrf_val,
+        },
+    )
+    assert ok_logout.status_code == 200
+    assert ok_logout.json()["logged_out"] is True
+    assert session_val not in ok_logout.text
+    assert csrf_val not in ok_logout.text
+    assert id_store.get_bff_session(session_val) is None
+    assert authed.get("/api/v1/auth/me").status_code == 401
+
+    logout_audits = id_store.list_audit_events(event_type="logout")
+    assert len(logout_audits) == 1
+    assert logout_audits[0].actor_id.startswith("usr_")
+    assert logout_audits[0].subject == "logout-user-1"
+
+    # C. Repeated logout after invalidation returns 200 safely & adds no duplicate audit
+    repeat_resp = authed.post(
+        "/api/v1/auth/logout",
+        headers={"Origin": "https://app.agentforge.test"},
+    )
+    assert repeat_resp.status_code == 200
+    assert len(id_store.list_audit_events(event_type="logout")) == 1

@@ -191,6 +191,61 @@ def _resolve_oidc_callback_url(request: Request) -> str:
     return str(request.url_for("oidc_callback"))
 
 
+def _validate_request_origin(request: Request) -> None:
+    """Enforce strict Origin header validation when an Origin header is supplied."""
+    if "origin" not in request.headers:
+        return
+    raw_origin = (request.headers.get("origin") or "").strip()
+    parsed_origin = urlparse(raw_origin)
+    scheme = parsed_origin.scheme.lower()
+    netloc = parsed_origin.netloc.lower()
+    cleaned_origin = (
+        f"{scheme}://{netloc}" if scheme in ("http", "https") and netloc else ""
+    )
+    if (
+        not raw_origin
+        or not cleaned_origin
+        or parsed_origin.path not in ("", "/")
+        or parsed_origin.params
+        or parsed_origin.query
+        or parsed_origin.fragment
+        or parsed_origin.username is not None
+        or parsed_origin.password is not None
+        or raw_origin.rstrip("/").lower() != cleaned_origin
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Origin header rejected by CSRF policy.",
+        )
+
+    allowed: set[str] = set()
+    for candidate in settings.CORS_ORIGINS:
+        c_raw = candidate.strip()
+        if not c_raw or c_raw == "*":
+            continue
+        p = urlparse(c_raw)
+        if p.scheme and p.netloc:
+            allowed.add(f"{p.scheme.lower()}://{p.netloc.lower()}")
+    configured_base = (settings.APP_PUBLIC_BASE_URL or "").strip().rstrip("/")
+    if configured_base:
+        parsed_base = urlparse(configured_base)
+        if parsed_base.scheme and parsed_base.netloc:
+            allowed.add(f"{parsed_base.scheme.lower()}://{parsed_base.netloc.lower()}")
+    elif not settings.is_production:
+        req_host = (request.url.hostname or "").lower()
+        if req_host in _LOCAL_DEV_HOSTS:
+            parsed_req = urlparse(str(request.base_url).rstrip("/"))
+            if parsed_req.scheme and parsed_req.netloc:
+                allowed.add(
+                    f"{parsed_req.scheme.lower()}://{parsed_req.netloc.lower()}"
+                )
+    if cleaned_origin not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Origin header rejected by CSRF policy.",
+        )
+
+
 def _validate_csrf_and_origin(
     request: Request,
     *,
@@ -198,6 +253,7 @@ def _validate_csrf_and_origin(
     x_csrf_token: str | None,
 ) -> None:
     """Enforce CSRF double-submit token and strict Origin check for cookie requests."""
+    _validate_request_origin(request)
     if not expected_csrf or not x_csrf_token:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -208,28 +264,6 @@ def _validate_csrf_and_origin(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid CSRF validation token.",
         )
-    origin = request.headers.get("origin")
-    if origin:
-        cleaned_origin = origin.strip().rstrip("/")
-        allowed = {
-            o.strip().rstrip("/")
-            for o in settings.CORS_ORIGINS
-            if o.strip() and o.strip() != "*"
-        }
-        configured_base = (settings.APP_PUBLIC_BASE_URL or "").strip().rstrip("/")
-        if configured_base:
-            parsed_base = urlparse(configured_base)
-            if parsed_base.scheme and parsed_base.netloc:
-                allowed.add(f"{parsed_base.scheme.lower()}://{parsed_base.netloc}")
-        elif not settings.is_production:
-            req_host = (request.url.hostname or "").lower()
-            if req_host in _LOCAL_DEV_HOSTS:
-                allowed.add(str(request.base_url).rstrip("/"))
-        if cleaned_origin not in allowed:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Origin header rejected by CSRF policy.",
-            )
 
 
 async def resolve_authenticated_actor(
@@ -626,9 +660,12 @@ async def oidc_logout(
     x_csrf_token: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
 ) -> LogoutResponse:
     """Revoke server-side session, clear auth cookies, and record logout audit."""
+    _validate_request_origin(request)
+
     store = _get_identity_store()
     session_cookie = request.cookies.get(settings.BFF_COOKIE_NAME)
-    actor_id = "anonymous"
+    terminated_session = False
+    actor_id: str | None = None
     issuer: str | None = None
     subject: str | None = None
 
@@ -643,20 +680,22 @@ async def oidc_logout(
             actor_id = existing.actor_id
             issuer = existing.issuer
             subject = existing.subject
-        store.delete_bff_session(session_cookie)
+            terminated_session = True
+            store.delete_bff_session(session_cookie)
 
     response.delete_cookie(settings.BFF_COOKIE_NAME, path="/")
     response.delete_cookie(settings.BFF_CSRF_COOKIE_NAME, path="/")
     response.delete_cookie(settings.BFF_STATE_COOKIE_NAME, path="/api/v1/auth")
 
-    store.record_audit_event(
-        event_type="logout",
-        actor_id=actor_id,
-        issuer=issuer,
-        subject=subject,
-        outcome="success",
-        reason="User session terminated.",
-    )
+    if terminated_session and actor_id is not None:
+        store.record_audit_event(
+            event_type="logout",
+            actor_id=actor_id,
+            issuer=issuer,
+            subject=subject,
+            outcome="success",
+            reason="User session terminated.",
+        )
 
     logout_url: str | None = None
     try:
