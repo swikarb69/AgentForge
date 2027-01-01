@@ -83,6 +83,190 @@ def test_install_backup_task_targets_live_docker_and_redacts_secrets(
     assert "IgnoreNew" in out
 
 
+@pytest.mark.skipif(
+    platform.system() != "Windows",
+    reason="PowerShell Task Scheduler installer targets Windows host.",
+)
+def test_install_backup_task_python_resolution_validation_and_fallbacks(
+    tmp_path: Path,
+) -> None:
+    """Verify explicit -PythonExe preference, Python314 rejection, and safe errors."""
+    key_material = "Installer-Resolution-Key-Material-2027!"  # noqa: S105
+    key_file = _make_key(tmp_path, value=key_material)
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    ps_bin = shutil.which("powershell") or "powershell"
+    installer = str(_REPO_ROOT / "scripts" / "install_backup_task.ps1")
+
+    # 1. Explicit valid -PythonExe is preferred and validated
+    explicit_ok = subprocess.run(  # noqa: S603
+        [
+            ps_bin,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            installer,
+            "-BackupDir",
+            str(backup_dir),
+            "-KeyFile",
+            str(key_file),
+            "-PythonExe",
+            sys.executable,
+            "-InspectOnly",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert explicit_ok.returncode == 0, explicit_ok.stderr
+    assert f"Execute           : {Path(sys.executable).resolve()}" in explicit_ok.stdout
+    assert "PythonResolution  : Explicit (-PythonExe)" in explicit_ok.stdout
+    assert key_material not in explicit_ok.stdout + explicit_ok.stderr
+
+    # 2. Missing explicit -PythonExe fails closed without silent fallback
+    missing_python = tmp_path / "missing-python.exe"
+    explicit_missing = subprocess.run(  # noqa: S603
+        [
+            ps_bin,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            installer,
+            "-BackupDir",
+            str(backup_dir),
+            "-KeyFile",
+            str(key_file),
+            "-PythonExe",
+            str(missing_python),
+            "-InspectOnly",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert explicit_missing.returncode != 0
+    assert "failed validation" in explicit_missing.stderr.lower()
+    assert key_material not in explicit_missing.stdout + explicit_missing.stderr
+
+    # 3. Incomplete explicit interpreter (e.g. C:\Python314\python.exe) is rejected
+    py314 = Path(r"C:\Python314\python.exe")
+    if py314.is_file():
+        explicit_py314 = subprocess.run(  # noqa: S603
+            [
+                ps_bin,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                installer,
+                "-BackupDir",
+                str(backup_dir),
+                "-KeyFile",
+                str(key_file),
+                "-PythonExe",
+                str(py314),
+                "-InspectOnly",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert explicit_py314.returncode != 0
+        assert "missing required module" in explicit_py314.stderr.lower()
+        assert key_material not in explicit_py314.stdout + explicit_py314.stderr
+
+    # 4. Auto-discovery skips incomplete C:\Python314 / bad PATH stubs
+    stub_dir = tmp_path / "bad_path"
+    stub_dir.mkdir()
+    (stub_dir / "python.cmd").write_text("@echo off\r\nexit /b 1\r\n", encoding="utf-8")
+    valid_dir = str(Path(sys.executable).resolve().parent)
+    ps_dir = str(Path(ps_bin).resolve().parent)
+    path_parts = [str(stub_dir)]
+    if py314.is_file():
+        path_parts.append(str(py314.parent))
+    path_parts.extend([valid_dir, ps_dir])
+    env_skipped = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_PYTHON_EXE"}
+    }
+    env_skipped["PATH"] = os.pathsep.join(path_parts)
+
+    auto_skip = subprocess.run(  # noqa: S603
+        [
+            ps_bin,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            installer,
+            "-BackupDir",
+            str(backup_dir),
+            "-KeyFile",
+            str(key_file),
+            "-SkipWellKnownPythonPaths",
+            "-InspectOnly",
+        ],
+        capture_output=True,
+        text=True,
+        env=env_skipped,
+        check=False,
+        timeout=30,
+    )
+    assert auto_skip.returncode == 0, auto_skip.stderr
+    assert f"Execute           : {Path(sys.executable).resolve()}" in auto_skip.stdout
+    assert "PythonResolution  : Auto-validated" in auto_skip.stdout
+    if py314.is_file():
+        assert str(py314) not in auto_skip.stdout
+
+    # 5. Safe explicit failure when no valid Python interpreter exists anywhere
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir()
+    env_none = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_PYTHON_EXE"}
+    }
+    none_parts = [str(stub_dir)]
+    if py314.is_file():
+        none_parts.append(str(py314.parent))
+    none_parts.append(ps_dir)
+    env_none["PATH"] = os.pathsep.join(none_parts)
+
+    no_valid = subprocess.run(  # noqa: S603
+        [
+            ps_bin,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            installer,
+            "-RepoRoot",
+            str(empty_repo),
+            "-BackupDir",
+            str(backup_dir),
+            "-KeyFile",
+            str(key_file),
+            "-SkipWellKnownPythonPaths",
+            "-InspectOnly",
+        ],
+        capture_output=True,
+        text=True,
+        env=env_none,
+        check=False,
+        timeout=30,
+    )
+    assert no_valid.returncode != 0
+    assert "no validated python executable" in no_valid.stderr.lower()
+    assert "-pythonexe" in no_valid.stderr.lower()
+    assert key_material not in no_valid.stdout + no_valid.stderr
+
+
 def test_live_docker_backup_docker_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

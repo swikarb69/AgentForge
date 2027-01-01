@@ -21,11 +21,210 @@ param(
     [string]$BackupDir = "F:\AgentForgeBackups",
     [string]$SourceDb = "D:\00. GITHUB\AgentForge\agentforge.db",
     [string]$KeyFile = "$env:USERPROFILE\.agentforge\backup.key",
-    [string]$PythonExe = (Get-Command python -ErrorAction Stop).Source,
+    [string]$PythonExe = "",
+    [switch]$SkipWellKnownPythonPaths,
     [switch]$InspectOnly
 )
 
 $ErrorActionPreference = "Stop"
+
+function Test-AgentForgePythonCandidate {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$CandidatePath,
+        [Parameter(Mandatory = $true)]
+        [string]$RepositoryRoot
+    )
+
+    $trimmed = $CandidatePath.Trim()
+    if (-not $trimmed) {
+        return [pscustomobject]@{
+            Ok     = $false
+            Path   = $CandidatePath
+            Reason = "Empty executable path."
+        }
+    }
+
+    $resolvedPath = $trimmed
+    try {
+        if (-not (Test-Path -LiteralPath $resolvedPath -PathType Leaf)) {
+            if ($trimmed -notmatch "[\\/]") {
+                $cmd = Get-Command -Name $trimmed -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
+                    $resolvedPath = $cmd.Source
+                } else {
+                    return [pscustomobject]@{
+                        Ok     = $false
+                        Path   = $trimmed
+                        Reason = "Executable not found."
+                    }
+                }
+            } else {
+                return [pscustomobject]@{
+                    Ok     = $false
+                    Path   = $trimmed
+                    Reason = "Executable file does not exist."
+                }
+            }
+        }
+        $resolvedPath = (Resolve-Path -LiteralPath $resolvedPath -ErrorAction Stop).Path
+    } catch {
+        return [pscustomobject]@{
+            Ok     = $false
+            Path   = $trimmed
+            Reason = "Path inaccessible or invalid: $($_.Exception.Message)"
+        }
+    }
+
+    if ($resolvedPath -match "\\Microsoft\\WindowsApps\\python[^\\]*\.exe$") {
+        return [pscustomobject]@{
+            Ok     = $false
+            Path   = $resolvedPath
+            Reason = "Windows Store App Execution Alias is not a supported runtime."
+        }
+    }
+
+    $probeScript = @"
+import os, sys
+os.environ['AGENTFORGE_DISABLE_DOTENV'] = '1'
+repo_root = sys.argv[1]
+if repo_root and repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
+import cryptography
+import pydantic
+snapshot_mod = os.path.join(repo_root, 'backend', 'app', 'core', 'docker_snapshot.py')
+if os.path.isfile(snapshot_mod):
+    import backend.app.core.backup_automation
+    import backend.app.core.docker_snapshot
+"@
+
+    $safeRepoRoot = $RepositoryRoot.TrimEnd('\', '/')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $resolvedPath
+    $psi.Arguments = "-c `"$($probeScript -replace '"', '\"')`" `"$safeRepoRoot`""
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if (-not $proc.WaitForExit(15000)) {
+            try { $proc.Kill() } catch { }
+            return [pscustomobject]@{
+                Ok     = $false
+                Path   = $resolvedPath
+                Reason = "Python validation timed out after 15s."
+            }
+        }
+        if ($proc.ExitCode -ne 0) {
+            $errText = $proc.StandardError.ReadToEnd().Trim()
+            $detail = if ($errText -match "ModuleNotFoundError:\s*No module named\s+'([^']+)'") {
+                "missing required module '$($Matches[1])'"
+            } else {
+                "dependency check failed (exit=$($proc.ExitCode))"
+            }
+            return [pscustomobject]@{
+                Ok     = $false
+                Path   = $resolvedPath
+                Reason = $detail
+            }
+        }
+    } catch {
+        return [pscustomobject]@{
+            Ok     = $false
+            Path   = $resolvedPath
+            Reason = "Unable to execute interpreter: $($_.Exception.Message)"
+        }
+    }
+
+    return [pscustomobject]@{
+        Ok     = $true
+        Path   = $resolvedPath
+        Reason = "Validated runtime dependencies."
+    }
+}
+
+function Resolve-AgentForgePython {
+    param(
+        [string]$ExplicitPythonExe = "",
+        [Parameter(Mandatory = $true)]
+        [string]$RepositoryRoot,
+        [switch]$NoWellKnownPaths
+    )
+
+    if ($ExplicitPythonExe -and $ExplicitPythonExe.Trim()) {
+        $explicitCheck = Test-AgentForgePythonCandidate -CandidatePath $ExplicitPythonExe -RepositoryRoot $RepositoryRoot
+        if (-not $explicitCheck.Ok) {
+            throw "Supplied -PythonExe failed validation ('$($explicitCheck.Path)'): $($explicitCheck.Reason). Pass a validated interpreter (e.g. -PythonExe C:\Users\<user>\anaconda3\python.exe or repo .venv\Scripts\python.exe)."
+        }
+        return [pscustomobject]@{
+            Path   = $explicitCheck.Path
+            Source = "Explicit (-PythonExe)"
+        }
+    }
+
+    $rawCandidates = New-Object System.Collections.Generic.List[string]
+    $rawCandidates.Add((Join-Path $RepositoryRoot ".venv\Scripts\python.exe"))
+    $rawCandidates.Add((Join-Path $RepositoryRoot "venv\Scripts\python.exe"))
+
+    if ($env:VIRTUAL_ENV) {
+        $rawCandidates.Add((Join-Path $env:VIRTUAL_ENV "Scripts\python.exe"))
+    }
+    if ($env:CONDA_PYTHON_EXE) {
+        $rawCandidates.Add($env:CONDA_PYTHON_EXE)
+    }
+    if ($env:CONDA_PREFIX) {
+        $rawCandidates.Add((Join-Path $env:CONDA_PREFIX "python.exe"))
+    }
+
+    if (-not $NoWellKnownPaths) {
+        $wellKnownRoots = @(
+            $env:USERPROFILE,
+            $env:LOCALAPPDATA,
+            $env:ProgramData
+        ) | Where-Object { $_ }
+        foreach ($root in $wellKnownRoots) {
+            foreach ($dist in @("anaconda3", "miniconda3", "mambaforge")) {
+                $rawCandidates.Add((Join-Path $root "$dist\python.exe"))
+            }
+        }
+    }
+
+    $pathCommands = Get-Command -Name "python" -All -CommandType Application -ErrorAction SilentlyContinue
+    foreach ($cmd in $pathCommands) {
+        if ($cmd.Source) {
+            $rawCandidates.Add($cmd.Source)
+        }
+    }
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $rejected = New-Object System.Collections.Generic.List[string]
+    foreach ($candidate in $rawCandidates) {
+        if (-not $candidate -or -not $candidate.Trim()) {
+            continue
+        }
+        $normalized = $candidate.Trim()
+        if (-not $seen.Add($normalized)) {
+            continue
+        }
+        $check = Test-AgentForgePythonCandidate -CandidatePath $normalized -RepositoryRoot $RepositoryRoot
+        if ($check.Ok) {
+            return [pscustomobject]@{
+                Path   = $check.Path
+                Source = "Auto-validated"
+            }
+        }
+        $rejected.Add("$($check.Path) ($($check.Reason))")
+    }
+
+    $checkedSummary = if ($rejected.Count -gt 0) {
+        $rejected -join "; "
+    } else {
+        "none discovered"
+    }
+    throw "No validated Python executable with required AgentForge backup dependencies (cryptography, pydantic) was found. Checked: $checkedSummary. Supply a valid interpreter explicitly with -PythonExe."
+}
 
 # 1. Check for existing conflicting tasks
 $existing = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
@@ -39,6 +238,13 @@ if ($existing) {
 if (-not (Test-Path $RepoRoot)) {
     throw "Repository root not found: $RepoRoot"
 }
+
+$resolvedPython = Resolve-AgentForgePython `
+    -ExplicitPythonExe $PythonExe `
+    -RepositoryRoot $RepoRoot `
+    -NoWellKnownPaths:$SkipWellKnownPythonPaths
+$resolvedPythonExe = $resolvedPython.Path
+$resolvedPythonSource = $resolvedPython.Source
 
 $backupRoot = Split-Path -Qualifier $BackupDir
 if ($backupRoot -and -not (Test-Path "$backupRoot\")) {
@@ -82,7 +288,8 @@ Write-Output "TargetMode        : $TargetMode ($targetSummary)"
 Write-Output "RunAs             : $env:USERNAME (Interactive, Limited / non-elevated)"
 Write-Output "Schedule          : Daily at $ScheduleTime (WakeToRun=False, StartWhenAvailable=False)"
 Write-Output "OverlapPolicy     : IgnoreNew (prevents overlapping backup runs)"
-Write-Output "Execute           : $PythonExe"
+Write-Output "Execute           : $resolvedPythonExe"
+Write-Output "PythonResolution  : $resolvedPythonSource"
 Write-Output "Arguments         : $taskArgs"
 Write-Output "WorkingDirectory  : $RepoRoot"
 Write-Output "PowerPolicyImpact : None (does not wake system; skips if on battery)"
@@ -93,7 +300,7 @@ if ($InspectOnly -or $WhatIfPreference) {
     exit 0
 }
 
-$action = New-ScheduledTaskAction -Execute $PythonExe -Argument $taskArgs -WorkingDirectory $RepoRoot
+$action = New-ScheduledTaskAction -Execute $resolvedPythonExe -Argument $taskArgs -WorkingDirectory $RepoRoot
 $trigger = New-ScheduledTaskTrigger -Daily -At $ScheduleTime
 $settings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew `
