@@ -1,43 +1,57 @@
 services:
-  # Hardened Docker Socket Proxy Sidecar
-  # Mediates container execution strictly for the dedicated execution broker.
-  # Isolated on broker-internal network; inaccessible to the main application.
-  docker-proxy:
+  # Layer 1: Hardened Docker Socket Backend (tecnativa/docker-socket-proxy with strict ACL template)
+  # Isolated solely on docker-socket-internal; never reachable by app or execution-broker.
+  docker-socket-backend:
     image: tecnativa/docker-socket-proxy@sha256:be1ac64f33bd82043beb504822a17ba6b71668ea1ad7cf51a9a01d27bb7ab047
-    container_name: agentforge-docker-proxy
+    container_name: agentforge-docker-socket-backend
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run
+      - /var/lib/haproxy
     security_opt:
       - no-new-privileges:true
     environment:
-      - CONTAINERS=1   # Allow creating, starting, and inspecting containers
-      - ALLOW_START=1  # Allow starting containers
-      - ALLOW_STOP=1   # Allow stopping containers
-      - IMAGES=1       # Allow inspecting sandbox images
-      - INFO=1         # Allow docker info ping
-      - PING=1         # Allow docker engine ping
-      - VERSION=1      # Allow docker engine version check
-      - POST=1         # Allow POST requests for container operations
-      - BUILD=0        # Disallow building images
-      - COMMIT=0       # Disallow container commits
-      - CONFIGS=0      # Disallow configs
-      - DISTRIBUTION=0 # Disallow distribution
-      - EXEC=0         # Disallow docker exec
-      - GRPC=0         # Disallow grpc
-      - NETWORKS=0     # Disallow network alterations
-      - NODES=0        # Disallow swarm nodes
-      - PLUGINS=0      # Disallow plugins
-      - SERVICES=0     # Disallow swarm services
-      - SESSION=0      # Disallow sessions
-      - SWARM=0        # Disallow swarm
-      - SYSTEM=1       # Allow system inspection for healthchecks
-      - TASKS=0        # Disallow swarm tasks
-      - VOLUMES=1      # Allow broker to manage per-execution isolated volumes
-      - SECRETS=0      # Disallow secrets access
-      - LOG_LEVEL=info # Detailed proxy logging for diagnostic auditing
+      - LOG_LEVEL=warning
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./deploy/docker-proxy/haproxy.cfg.template:/usr/local/etc/haproxy/haproxy.cfg.template:ro
+    networks:
+      - docker-socket-internal
+
+  # Layer 2: Non-root Least-Privilege Docker API Authorization Proxy (no docker.sock mount)
+  # Enforces HTTP method, canonical path, sandbox ID, and JSON payload validation.
+  docker-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: app-runtime
+    image: agentforge:0.11.0
+    command: ["python", "-m", "backend.app.execution.docker_proxy"]
+    container_name: agentforge-docker-proxy
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - DOCKER_PROXY_LISTEN_HOST=0.0.0.0
+      - DOCKER_PROXY_LISTEN_PORT=2375
+      - DOCKER_PROXY_UPSTREAM_HOST=docker-socket-backend
+      - DOCKER_PROXY_UPSTREAM_PORT=2375
+    depends_on:
+      - docker-socket-backend
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:2375/_ping', timeout=2)"]
+      interval: 5s
+      timeout: 5s
+      start_period: 5s
+      retries: 10
     networks:
       - broker-internal
+      - docker-socket-internal
 
   # Dedicated Sandbox Execution Broker
   # Mediates all container execution requests with zero-trust validation.
@@ -131,6 +145,9 @@ networks:
     internal: true
   broker-internal:
     name: broker-internal
+    internal: true
+  docker-socket-internal:
+    name: docker-socket-internal
     internal: true
 
 volumes:

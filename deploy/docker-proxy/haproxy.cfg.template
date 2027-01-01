@@ -1,0 +1,73 @@
+global
+    log stdout format raw daemon "${LOG_LEVEL}"
+
+    pidfile /run/haproxy.pid
+    maxconn 2000
+
+    server-state-file /var/lib/haproxy/server-state
+
+defaults
+    mode http
+    log global
+    option httplog
+    option dontlognull
+    option http-server-close
+    option redispatch
+    retries 3
+    timeout http-request 10s
+    timeout queue 1m
+    timeout connect 10s
+    timeout client 10m
+    timeout server 10m
+    timeout http-keep-alive 10s
+    timeout check 10s
+    maxconn 2000
+
+    load-server-state-from-file global
+
+    errorfile 400 /usr/local/etc/haproxy/errors/400.http
+    errorfile 403 /usr/local/etc/haproxy/errors/403.http
+    errorfile 408 /usr/local/etc/haproxy/errors/408.http
+    errorfile 500 /usr/local/etc/haproxy/errors/500.http
+    errorfile 502 /usr/local/etc/haproxy/errors/502.http
+    errorfile 503 /usr/local/etc/haproxy/errors/503.http
+    errorfile 504 /usr/local/etc/haproxy/errors/504.http
+
+backend dockerbackend
+    server dockersocket $SOCKET_PATH
+
+frontend dockerfrontend
+    bind ${BIND_CONFIG}
+
+    # Block percent-encoded path tricks, dot/traversal segments, and repeated slashes
+    http-request deny deny_status 403 if { path -m reg (%|//|\.\.) }
+
+    # Reject container lifecycle/inspection endpoints explicitly disallowed by least-privilege policy
+    http-request deny deny_status 403 if { path -m reg -i ^(/v[1-9][0-9]*\.[0-9]+)?/containers/[^/]+/(kill|restart|pause|unpause|update|rename|exec|logs|export|stats|top|changes|prune)$ }
+
+    # 1. Daemon readiness and metadata (read-only)
+    http-request allow if { method GET } { path -m reg ^(/v[1-9][0-9]*\.[0-9]+)?/_ping$ }
+    http-request allow if { method HEAD } { path -m reg ^(/v[1-9][0-9]*\.[0-9]+)?/_ping$ }
+    http-request allow if { method GET } { path -m reg ^(/v[1-9][0-9]*\.[0-9]+)?/(version|info)$ }
+
+    # 2. Read-only inspection of allowlisted sandbox images only (no pull/build/delete)
+    http-request allow if { method GET } { path -m reg ^(/v[1-9][0-9]*\.[0-9]+)?/images/agentforge-sandbox(:(latest|0\.11\.0))?/json$ }
+
+    # 3. Per-execution workspace volume creation and scoped sandbox volume cleanup
+    http-request allow if { method POST } { path -m reg ^(/v[1-9][0-9]*\.[0-9]+)?/volumes/create$ }
+    http-request allow if { method DELETE } { path -m reg ^(/v[1-9][0-9]*\.[0-9]+)?/volumes/agentforge-ws-[0-9a-f]{12}$ }
+
+    # 4. Sandbox container creation (strict payload validated upstream by docker-proxy)
+    http-request allow if { method POST } { path -m reg ^(/v[1-9][0-9]*\.[0-9]+)?/containers/create$ }
+
+    # 5. Scoped sandbox container lifecycle ONLY (agentforge-sbx-<12hex> or 64-hex container IDs)
+    #    Peer containers (agentforge-app, agentforge-keycloak-iso, etc.) and GET /archive are denied.
+    http-request allow if { method GET } { path -m reg ^(/v[1-9][0-9]*\.[0-9]+)?/containers/(agentforge-sbx-[0-9a-f]{12}|[0-9a-f]{64})/json$ }
+    http-request allow if { method HEAD } { path -m reg ^(/v[1-9][0-9]*\.[0-9]+)?/containers/(agentforge-sbx-[0-9a-f]{12}|[0-9a-f]{64})/archive$ }
+    http-request allow if { method PUT } { path -m reg ^(/v[1-9][0-9]*\.[0-9]+)?/containers/(agentforge-sbx-[0-9a-f]{12}|[0-9a-f]{64})/archive$ }
+    http-request allow if { method POST } { path -m reg ^(/v[1-9][0-9]*\.[0-9]+)?/containers/(agentforge-sbx-[0-9a-f]{12}|[0-9a-f]{64})/(attach|wait|start|stop)$ }
+    http-request allow if { method DELETE } { path -m reg ^(/v[1-9][0-9]*\.[0-9]+)?/containers/(agentforge-sbx-[0-9a-f]{12}|[0-9a-f]{64})$ }
+
+    # Fail-closed default deny for all other Docker Engine API routes and methods
+    http-request deny deny_status 403
+    default_backend dockerbackend
