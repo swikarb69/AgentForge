@@ -2,7 +2,9 @@
 .SYNOPSIS
     Idempotent installer for the AgentForge daily encrypted backup scheduled task.
 .DESCRIPTION
-    Displays exact Windows Task Scheduler settings and requires explicit
+    Targets the live production-mode Docker stack (agentforge-app SQLite DB+WAL,
+    artifacts, workspaces, and Keycloak PostgreSQL) via scripts\live_docker_backup.py
+    by default. Displays exact Windows Task Scheduler settings and requires explicit
     interactive confirmation before registering any task. Never stores encryption
     passphrases in task arguments and never wakes the laptop from sleep or alters
     power policies.
@@ -11,6 +13,10 @@
 param(
     [string]$TaskName = "AgentForge-Daily-Encrypted-Backup",
     [string]$ScheduleTime = "02:30",
+    [ValidateSet("LiveDocker", "HostDb")]
+    [string]$TargetMode = "LiveDocker",
+    [string]$AppContainer = "agentforge-app",
+    [string]$PostgresContainer = "agentforge-kc-postgres-iso",
     [string]$RepoRoot = "D:\00. GITHUB\AgentForge",
     [string]$BackupDir = "F:\AgentForgeBackups",
     [string]$SourceDb = "D:\00. GITHUB\AgentForge\agentforge.db",
@@ -33,30 +39,46 @@ if ($existing) {
 if (-not (Test-Path $RepoRoot)) {
     throw "Repository root not found: $RepoRoot"
 }
-if (-not (Test-Path $SourceDb)) {
-    throw "Source SQLite DB not found: $SourceDb"
+
+$backupRoot = Split-Path -Qualifier $BackupDir
+if ($backupRoot -and -not (Test-Path "$backupRoot\")) {
+    throw "Backup destination drive/root is unavailable: $BackupDir"
 }
 
-$scriptPath = Join-Path $RepoRoot "scripts\backup_automation.py"
-if (-not (Test-Path $scriptPath)) {
-    throw "Backup automation script not found: $scriptPath"
+if ($TargetMode -eq "LiveDocker") {
+    $scriptPath = Join-Path $RepoRoot "scripts\live_docker_backup.py"
+    if (-not (Test-Path $scriptPath)) {
+        throw "Live Docker backup script not found: $scriptPath"
+    }
+    if (-not ($AppContainer -match "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")) {
+        throw "Invalid AppContainer name: $AppContainer"
+    }
+    if ($PostgresContainer -and -not ($PostgresContainer -match "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")) {
+        throw "Invalid PostgresContainer name: $PostgresContainer"
+    }
+    # Build safe arguments targeting live Docker volumes + PostgreSQL (key file path only; NEVER pass secret values)
+    $taskArgs = "`"$scriptPath`" --backup-dir `"$BackupDir`" --app-container `"$AppContainer`" --postgres-container `"$PostgresContainer`" --key-file `"$KeyFile`""
+    $targetSummary = "LiveDocker ($AppContainer SQLite+WAL/artifacts/workspaces + $PostgresContainer PostgreSQL)"
+} else {
+    if (-not (Test-Path $SourceDb)) {
+        throw "Source SQLite DB not found: $SourceDb"
+    }
+    $scriptPath = Join-Path $RepoRoot "scripts\backup_automation.py"
+    if (-not (Test-Path $scriptPath)) {
+        throw "Backup automation script not found: $scriptPath"
+    }
+    $taskArgs = "`"$scriptPath`" --source-db `"$SourceDb`" --backup-dir `"$BackupDir`" --key-file `"$KeyFile`""
+    $targetSummary = "HostDb ($SourceDb)"
 }
 
-# Build safe arguments (key file path only; NEVER pass secret/passphrase values)
-$taskArgs = "`"$scriptPath`" --source-db `"$SourceDb`" --backup-dir `"$BackupDir`" --key-file `"$KeyFile`""
-
-$action = New-ScheduledTaskAction -Execute $PythonExe -Argument $taskArgs -WorkingDirectory $RepoRoot
-$trigger = New-ScheduledTaskTrigger -Daily -At $ScheduleTime
-$settings = New-ScheduledTaskSettingsSet `
-    -MultipleInstances IgnoreNew `
-    -AllowStartIfOnBatteries:$false `
-    -DontStopIfGoingOnBatteries:$false `
-    -ExecutionTimeLimit (New-TimeSpan -Hours 1) `
-    -StartWhenAvailable:$false
-$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+$action = $null
+$trigger = $null
+$settings = $null
+$principal = $null
 
 Write-Output "=== PROPOSED WINDOWS SCHEDULED TASK DEFINITION ==="
 Write-Output "TaskName          : $TaskName"
+Write-Output "TargetMode        : $TargetMode ($targetSummary)"
 Write-Output "RunAs             : $env:USERNAME (Interactive, Limited / non-elevated)"
 Write-Output "Schedule          : Daily at $ScheduleTime (WakeToRun=False, StartWhenAvailable=False)"
 Write-Output "OverlapPolicy     : IgnoreNew (prevents overlapping backup runs)"
@@ -70,6 +92,16 @@ if ($InspectOnly -or $WhatIfPreference) {
     Write-Output "`nInspectOnly / WhatIf active: no Windows scheduled task registered."
     exit 0
 }
+
+$action = New-ScheduledTaskAction -Execute $PythonExe -Argument $taskArgs -WorkingDirectory $RepoRoot
+$trigger = New-ScheduledTaskTrigger -Daily -At $ScheduleTime
+$settings = New-ScheduledTaskSettingsSet `
+    -MultipleInstances IgnoreNew `
+    -AllowStartIfOnBatteries:$false `
+    -DontStopIfGoingOnBatteries:$false `
+    -ExecutionTimeLimit (New-TimeSpan -Hours 1) `
+    -StartWhenAvailable:$false
+$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 
 if ($existing | Where-Object { $_.TaskName -eq $TaskName }) {
     Write-Output "Task '$TaskName' already exists. Uninstall first or inspect cleanly before replacing."

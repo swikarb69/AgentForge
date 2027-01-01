@@ -18,6 +18,7 @@ from backend.app.core.backup_automation import (  # noqa: E402
     BackupAutomationError,
 )
 from backend.app.core.docker_snapshot import run_live_docker_backup  # noqa: E402
+from backend.app.core.logging_config import scrub_log_text  # noqa: E402
 
 
 def main() -> int:
@@ -72,13 +73,19 @@ def main() -> int:
         return 0
     except BackupAutomationError as exc:
         print(
-            json.dumps({"status": "error", "error": str(exc)}, indent=2),
+            json.dumps(
+                {"status": "error", "error": scrub_log_text(str(exc))},
+                indent=2,
+            ),
             file=sys.stderr,
         )
         return exc.exit_code
     except Exception as exc:
         print(
-            json.dumps({"status": "error", "error": str(exc)}, indent=2),
+            json.dumps(
+                {"status": "error", "error": scrub_log_text(str(exc))},
+                indent=2,
+            ),
             file=sys.stderr,
         )
         return EXIT_VALIDATION_ERROR

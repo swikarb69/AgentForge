@@ -195,6 +195,84 @@ def resolve_backup_key_file(explicit_key_file: Path | None = None) -> Path:
     return candidate
 
 
+def _acquire_and_run_backup(
+    *,
+    source_db: Path,
+    backup_dir: Path,
+    artifacts_dir: Path | None,
+    workspaces_dir: Path | None,
+    keycloak_dump_file: Path | None,
+    config_paths: list[Path] | None,
+    resolved_key_file: Path,
+    output_bundle: Path | None,
+    disk_info: dict[str, int],
+) -> dict[str, Any]:
+    target_bundle = (
+        output_bundle
+        if output_bundle is not None
+        else build_unique_bundle_path(backup_dir)
+    )
+    if target_bundle.exists() or Path(f"{target_bundle}.meta.json").exists():
+        raise BackupAutomationError(
+            f"Refusing to overwrite existing backup file: {target_bundle}",
+            exit_code=EXIT_VALIDATION_ERROR,
+        )
+
+    try:
+        create_summary = create_encrypted_backup_bundle(
+            source_db=source_db,
+            output_bundle=target_bundle,
+            artifacts_dir=artifacts_dir,
+            workspaces_dir=workspaces_dir,
+            keycloak_dump_file=keycloak_dump_file,
+            config_paths=config_paths,
+            key_file=resolved_key_file,
+            write_sidecar_meta=True,
+        )
+    except BackupAutomationError:
+        raise
+    except Exception as exc:
+        raise BackupAutomationError(
+            f"Encrypted backup creation failed: {exc}",
+            exit_code=EXIT_VALIDATION_ERROR,
+        ) from exc
+
+    try:
+        verify_summary = verify_encrypted_backup_bundle(
+            target_bundle,
+            key_file=resolved_key_file,
+        )
+    except Exception as exc:
+        raise BackupAutomationError(
+            f"Post-backup decryption/integrity verification failed: {exc}",
+            exit_code=EXIT_VERIFICATION_ERROR,
+        ) from exc
+
+    if not verify_summary.get("verified"):
+        raise BackupAutomationError(
+            "Post-backup verification returned verified=False.",
+            exit_code=EXIT_VERIFICATION_ERROR,
+        )
+
+    redacted_result = {
+        "status": "success",
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "bundle_file": str(target_bundle),
+        "bundle_size_bytes": create_summary["bundle_size_bytes"],
+        "bundle_sha256": create_summary["bundle_sha256"],
+        "source_schema_version": create_summary["source_schema_version"],
+        "source_state_digest": create_summary["source_state_digest"],
+        "component_counts": create_summary["component_counts"],
+        "verified": True,
+        "disk_free_bytes_pre": disk_info["free_bytes"],
+    }
+    history_file = backup_dir / "backup-history.jsonl"
+    with history_file.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(redacted_result, sort_keys=True) + "\n")
+
+    return redacted_result
+
+
 def run_automated_backup(
     *,
     source_db: Path,
@@ -206,6 +284,7 @@ def run_automated_backup(
     key_file: Path | None = None,
     output_bundle: Path | None = None,
     min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
+    acquire_lock: bool = True,
 ) -> dict[str, Any]:
     """Execute additive encrypted backup, self-verify decryption, and log summary."""
     if not source_db.exists() or not source_db.is_file():
@@ -228,69 +307,28 @@ def run_automated_backup(
         min_free_bytes=min_free_bytes,
     )
 
-    lock_path = backup_dir / ".agentforge-backup.lock"
-    with _exclusive_backup_lock(lock_path):
-        target_bundle = (
-            output_bundle
-            if output_bundle is not None
-            else build_unique_bundle_path(backup_dir)
-        )
-        if target_bundle.exists() or Path(f"{target_bundle}.meta.json").exists():
-            raise BackupAutomationError(
-                f"Refusing to overwrite existing backup file: {target_bundle}",
-                exit_code=EXIT_VALIDATION_ERROR,
-            )
-
-        try:
-            create_summary = create_encrypted_backup_bundle(
+    if acquire_lock:
+        lock_path = backup_dir / ".agentforge-backup.lock"
+        with _exclusive_backup_lock(lock_path):
+            return _acquire_and_run_backup(
                 source_db=source_db,
-                output_bundle=target_bundle,
+                backup_dir=backup_dir,
                 artifacts_dir=artifacts_dir,
                 workspaces_dir=workspaces_dir,
                 keycloak_dump_file=keycloak_dump_file,
                 config_paths=config_paths,
-                key_file=resolved_key_file,
-                write_sidecar_meta=True,
+                resolved_key_file=resolved_key_file,
+                output_bundle=output_bundle,
+                disk_info=disk_info,
             )
-        except BackupAutomationError:
-            raise
-        except Exception as exc:
-            raise BackupAutomationError(
-                f"Encrypted backup creation failed: {exc}",
-                exit_code=EXIT_VALIDATION_ERROR,
-            ) from exc
-
-        try:
-            verify_summary = verify_encrypted_backup_bundle(
-                target_bundle,
-                key_file=resolved_key_file,
-            )
-        except Exception as exc:
-            raise BackupAutomationError(
-                f"Post-backup decryption/integrity verification failed: {exc}",
-                exit_code=EXIT_VERIFICATION_ERROR,
-            ) from exc
-
-        if not verify_summary.get("verified"):
-            raise BackupAutomationError(
-                "Post-backup verification returned verified=False.",
-                exit_code=EXIT_VERIFICATION_ERROR,
-            )
-
-        redacted_result = {
-            "status": "success",
-            "timestamp_utc": datetime.now(UTC).isoformat(),
-            "bundle_file": str(target_bundle),
-            "bundle_size_bytes": create_summary["bundle_size_bytes"],
-            "bundle_sha256": create_summary["bundle_sha256"],
-            "source_schema_version": create_summary["source_schema_version"],
-            "source_state_digest": create_summary["source_state_digest"],
-            "component_counts": create_summary["component_counts"],
-            "verified": True,
-            "disk_free_bytes_pre": disk_info["free_bytes"],
-        }
-        history_file = backup_dir / "backup-history.jsonl"
-        with history_file.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(redacted_result, sort_keys=True) + "\n")
-
-        return redacted_result
+    return _acquire_and_run_backup(
+        source_db=source_db,
+        backup_dir=backup_dir,
+        artifacts_dir=artifacts_dir,
+        workspaces_dir=workspaces_dir,
+        keycloak_dump_file=keycloak_dump_file,
+        config_paths=config_paths,
+        resolved_key_file=resolved_key_file,
+        output_bundle=output_bundle,
+        disk_info=disk_info,
+    )

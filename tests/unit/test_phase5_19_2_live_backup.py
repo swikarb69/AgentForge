@@ -171,6 +171,12 @@ def test_live_docker_backup_captures_wal_artifacts_workspaces_pg_and_restores(
         # Ensure destructive docker commands are never invoked
         assert not any(bad in cmd for bad in ("rm", "down", "prune", "restart", "stop"))
 
+        if cmd[1] == "info":
+            return subprocess.CompletedProcess(cmd, 0, stdout="27.0.0\n", stderr="")
+
+        if cmd[1] == "inspect":
+            return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+
         if cmd[1] == "exec" and "python" in cmd:
             snap_tmp = tmp_path / "wal_online_snap.db"
             src = sqlite3.connect(str(sim_db))

@@ -99,3 +99,39 @@ groups:
         annotations:
           summary: "Production host disk usage >= 85%"
           description: "Root volume disk utilization is critically high (>= 85%)."
+
+      - alert: AgentForgeContainerRestartDetected
+        expr: resets(agentforge_uptime_seconds[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AgentForge backend process restart detected"
+          description: "Uptime counter reset on {{ $labels.instance }} within the last 15 minutes."
+
+      - alert: AgentForgeBackupStale
+        expr: (time() - agentforge_backup_last_success_timestamp_seconds) > 86400
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AgentForge encrypted backup is older than 24 hours"
+          description: "No verified live Docker encrypted backup completed within the last 24 hours."
+
+      - alert: AgentForgeBackupIntegrityFailed
+        expr: agentforge_backup_last_verified == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AgentForge encrypted backup verification failed"
+          description: "Latest encrypted .afbak post-backup verification failed or could not be decrypted."
+
+      - alert: AgentForgeRestoreFailureDetected
+        expr: increase(agentforge_restore_failures_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AgentForge disaster-recovery restore failure detected"
+          description: "One or more isolated or production restore validation checks failed in the last 15 minutes."
