@@ -17,14 +17,16 @@ import re
 from collections import OrderedDict
 from urllib.parse import parse_qs, unquote
 
-from backend.app.execution.broker import BrokerServerSecurityPolicy
 from backend.app.execution.exceptions import ContainerSecurityError
 from backend.app.execution.gatekeeper import (
     PROHIBITED_ENV_VARS,
     SandboxContainerPayloadValidator,
 )
 from backend.app.execution.models import ExecutionPolicy
-from backend.app.execution.policy import ExecutionPolicyEnforcer
+from backend.app.execution.policy import (
+    BrokerServerSecurityPolicy,
+    ExecutionPolicyEnforcer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -938,7 +940,18 @@ class DockerAPIAuthorizationProxy:
             if method == "HEAD":
                 return
 
-            resp_body = b""
+            is_sbx_inspect = (
+                method == "GET"
+                and norm_path.startswith("/containers/agentforge-sbx-")
+                and norm_path.endswith("/json")
+            )
+            should_capture = bool(
+                (created_name or is_sbx_inspect) and up_status in (200, 201)
+            )
+            resp_chunks: list[bytes] = []
+            captured_bytes = 0
+            capture_limit = 65_536
+
             if up_chunked:
                 while True:
                     chunk_hdr = await up_reader.readuntil(b"\r\n")
@@ -954,46 +967,55 @@ class DockerAPIAuthorizationProxy:
                         break
                     chunk_data = await up_reader.readexactly(sz + 2)
                     client_writer.write(chunk_data)
+                    if should_capture and captured_bytes < capture_limit:
+                        payload_part = chunk_data[:-2][: capture_limit - captured_bytes]
+                        resp_chunks.append(payload_part)
+                        captured_bytes += len(payload_part)
                 await client_writer.drain()
             elif up_cl is not None:
                 remaining = up_cl
-                collected: list[bytes] = []
-                collect_limit = 65_536
                 while remaining > 0:
                     data = await up_reader.read(min(remaining, 65536))
                     if not data:
                         break
                     client_writer.write(data)
-                    if created_name and up_status in (200, 201) and len(collected) < 4:
-                        collected.append(data[:collect_limit])
+                    if should_capture and captured_bytes < capture_limit:
+                        part = data[: capture_limit - captured_bytes]
+                        resp_chunks.append(part)
+                        captured_bytes += len(part)
                     remaining -= len(data)
                 await client_writer.drain()
-                if collected:
-                    resp_body = b"".join(collected)
             else:
                 # Read until EOF
-                collected = []
                 while True:
                     data = await up_reader.read(65536)
                     if not data:
                         break
                     client_writer.write(data)
-                    if created_name and up_status in (200, 201) and len(collected) < 4:
-                        collected.append(data[:65536])
+                    if should_capture and captured_bytes < capture_limit:
+                        part = data[: capture_limit - captured_bytes]
+                        resp_chunks.append(part)
+                        captured_bytes += len(part)
                 await client_writer.drain()
-                if collected:
-                    resp_body = b"".join(collected)
+
+            resp_body = b"".join(resp_chunks)
 
             # Track/untrack 64-hex container IDs cleanly
-            if created_name and up_status in (200, 201) and resp_body:
+            if should_capture and resp_body:
                 try:
-                    created_obj = json.loads(resp_body.decode("utf-8"))
-                    if isinstance(created_obj, dict) and isinstance(
-                        created_obj.get("Id"), str
-                    ):
-                        self.policy.register_created_container(
-                            created_obj["Id"], created_name
-                        )
+                    obj = json.loads(resp_body.decode("utf-8"))
+                    if isinstance(obj, dict) and isinstance(obj.get("Id"), str):
+                        if created_name:
+                            self.policy.register_created_container(
+                                obj["Id"], created_name
+                            )
+                        elif is_sbx_inspect and isinstance(obj.get("Name"), str):
+                            inspected_name = obj["Name"].lstrip("/")
+                            expected_name = norm_path.split("/")[2]
+                            if inspected_name == expected_name:
+                                self.policy.register_created_container(
+                                    obj["Id"], expected_name
+                                )
                 except Exception:  # noqa: S110  # nosec B110
                     pass
             elif method == "DELETE" and norm_path.startswith("/containers/"):

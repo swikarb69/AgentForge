@@ -390,13 +390,13 @@ def test_async_proxy_blocks_peer_without_upstream_and_proxies_lifecycle() -> Non
 
             if "/containers/create" in target:
                 resp = json.dumps({"Id": _FAKE_CID}).encode("utf-8")
-                cl_hdr = (
-                    f"Content-Length: {len(resp)}\r\nConnection: close\r\n\r\n"
-                ).encode()
+                chunk_hdr = f"{len(resp):x}\r\n".encode("ascii")
                 writer.write(
                     b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n"
-                    + cl_hdr
+                    b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    + chunk_hdr
                     + resp
+                    + b"\r\n0\r\n\r\n"
                 )
                 await writer.drain()
             elif "/attach" in target:
@@ -570,6 +570,7 @@ def test_compose_and_haproxy_enforce_two_layer_docker_socket_isolation() -> None
 
         proxy_svc = services["docker-proxy"]
         assert proxy_svc.get("read_only") is True
+        assert proxy_svc.get("tmpfs") == ["/tmp"]  # noqa: S108
         assert proxy_svc.get("cap_drop") == ["ALL"]
         assert "volumes" not in proxy_svc
         assert "broker-internal" in proxy_svc["networks"]

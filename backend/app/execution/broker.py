@@ -31,17 +31,19 @@ from backend.app.execution.exceptions import (
     ContainerSecurityError,
     WorkspaceSecurityError,
 )
-from backend.app.execution.gatekeeper import (
-    DEFAULT_ALLOWED_IMAGES,
-    PROHIBITED_ENV_VARS,
-)
 from backend.app.execution.models import (
     ExecutionPolicy,
     ExecutionStatus,
 )
-from backend.app.execution.policy import ExecutionPolicyEnforcer
+from backend.app.execution.policy import (
+    BrokerServerSecurityPolicy,
+    ExecutionPolicyEnforcer,
+)
 
 logger = logging.getLogger(__name__)
+
+
+__all__ = ["BrokerServerSecurityPolicy"]
 
 
 def parse_memory_bytes(mem_str: str) -> int:
@@ -70,50 +72,6 @@ def parse_memory_bytes(mem_str: str) -> int:
         raise ContainerSecurityError(
             f"Invalid memory limit format: '{mem_str}'"
         ) from None
-
-
-class BrokerServerSecurityPolicy:
-    """Server-owned immutable security constraints for sandboxed execution."""
-
-    # Resource Ceilings
-    MAX_TIMEOUT_SECONDS: float = 60.0
-    MAX_MEMORY_BYTES: int = 512 * 1024 * 1024  # 512 MB
-    MAX_MEMORY_STR: str = "512m"
-    MAX_CPU_QUOTA: float = 2.0
-    MAX_PIDS_LIMIT: int = 64
-    MAX_OUTPUT_SIZE_BYTES: int = 100_000
-
-    # Workspace Limits
-    MAX_WORKSPACE_FILES_COUNT: int = 500
-    MAX_SINGLE_FILE_SIZE_BYTES: int = 1_048_576  # 1 MB
-    MAX_AGGREGATE_WORKSPACE_SIZE_BYTES: int = 10_485_760  # 10 MB
-
-    # Network
-    ALLOW_NETWORK: bool = False
-
-    # Allowed Commands (base executables)
-    ALLOWED_COMMANDS: tuple[str, ...] = (
-        "python",
-        "python3",
-        "pytest",
-        "ruff",
-        "mypy",
-        "git",
-        "echo",
-    )
-
-    # Allowed Environment Variables
-    ALLOWED_ENV_VARS: tuple[str, ...] = (
-        "PYTHONUNBUFFERED",
-        "PYTHONDONTWRITEBYTECODE",
-        "PATH",
-        "LANG",
-        "LC_ALL",
-        "TMPDIR",
-    )
-
-    PROHIBITED_ENV_VARS: tuple[str, ...] = PROHIBITED_ENV_VARS
-    ALLOWED_IMAGES: tuple[str, ...] = DEFAULT_ALLOWED_IMAGES
 
 
 class ExecutionBrokerRequest(BaseModel):

@@ -32,6 +32,8 @@ services:
     container_name: agentforge-docker-proxy
     restart: unless-stopped
     read_only: true
+    tmpfs:
+      - /tmp
     cap_drop:
       - ALL
     security_opt:
