@@ -63,6 +63,7 @@ from backend.app.orchestration.service import (
     get_orchestration_service,
 )
 from backend.app.orchestration.stage_registry import create_default_stage_registry
+from backend.app.orchestration.states import StageType
 from backend.app.orchestration.storage import InMemoryWorkflowStore
 from backend.app.planning.models import (
     ChangeType,
@@ -214,6 +215,36 @@ def _create_bff_session_client(
     return client, csrf_tok
 
 
+def _build_isolated_workflow_service(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    vault: SqliteArtifactVault,
+    svc: ApprovalService,
+    exec_svc: ExecutionService,
+    rev_svc: ReviewService,
+    repo_map: dict[str, Path],
+) -> OrchestrationService:
+    """Create isolated OrchestrationService scoped to tmp fixture repos."""
+    registry = create_default_stage_registry(artifact_vault=vault, approval_service=svc)
+    exec_adapter = registry.get_adapter(StageType.EXECUTION_VERIFICATION)
+    exec_adapter.service = exec_svc  # type: ignore[attr-defined]
+    rev_adapter = registry.get_adapter(StageType.CODE_REVIEW)
+    rev_adapter.service = rev_svc  # type: ignore[attr-defined]
+    wf_svc = OrchestrationService(
+        store=InMemoryWorkflowStore(),
+        stage_registry=registry,
+    )
+    orig_execute = wf_svc.executor.execute
+
+    async def _scoped_execute(run: Any, context: Any) -> Any:
+        if context.repository_path is None and run.repository_reference in repo_map:
+            context.repository_path = repo_map[run.repository_reference]
+        return await orig_execute(run, context)
+
+    monkeypatch.setattr(wf_svc.executor, "execute", _scoped_execute)
+    return wf_svc
+
+
 def test_cross_repo_authorization_across_all_routers_and_no_kc_admin_bypass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -236,9 +267,13 @@ def test_cross_repo_authorization_across_all_routers_and_no_kc_admin_bypass(
         generation_service=gen_svc,
     )
     rev_svc = ReviewService(generation_service=gen_svc, execution_service=exec_svc)
-    wf_svc = OrchestrationService(
-        store=InMemoryWorkflowStore(),
-        stage_registry=create_default_stage_registry(),
+    wf_svc = _build_isolated_workflow_service(
+        monkeypatch,
+        vault=_vault,
+        svc=_svc,
+        exec_svc=exec_svc,
+        rev_svc=rev_svc,
+        repo_map={"org/repo-a": repo_a, "org/repo-b": repo_b},
     )
     monkeypatch.setattr(generation_routes, "generation_service", gen_svc)
     monkeypatch.setattr(execution_routes, "execution_service", exec_svc)
@@ -1026,9 +1061,13 @@ def test_persistent_resource_ownership_splice_prevention_and_dashboard_summary(
         execution_service=exec_svc,
         governance_store=gov_store,
     )
-    wf_svc = OrchestrationService(
-        store=InMemoryWorkflowStore(),
-        stage_registry=create_default_stage_registry(),
+    wf_svc = _build_isolated_workflow_service(
+        monkeypatch,
+        vault=_vault,
+        svc=_svc,
+        exec_svc=exec_svc,
+        rev_svc=rev_svc,
+        repo_map={"org/repo-a": repo_a, "org/repo-b": repo_b},
     )
     monkeypatch.setattr(generation_routes, "generation_service", gen_svc)
     monkeypatch.setattr(execution_routes, "execution_service", exec_svc)
