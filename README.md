@@ -18,12 +18,65 @@ $$\text{Understand} \longrightarrow \text{Plan} \longrightarrow \text{Implement}
 
 ## Current Project Status
 
-> [!NOTE]
-> **Release v0.11.0 — Implemented Hardened Baseline vs. Pending External Provisioning**
+> [!IMPORTANT]
+> **Project Status: `TEMPORARILY PAUSED — JANUARY 2, 2027`**
 >
-> - **Implemented & Tested in Repository / CI:** Full 9-stage autonomous orchestration pipeline (`backend/app/`), React 19 BFF Governance SPA (`frontend/`), Keycloak OIDC (Authorization Code + PKCE `S256` + `HttpOnly` SQLite BFF sessions + CSRF/Origin validation), repository-scoped RBAC/ACL enforcement (`user_repository_permissions`), separation of duties & immutable SHA-256 hash-chained approval/release vault (`artifact_vault`, `approval_audit_events`), Docker execution broker + `docker-socket-proxy` isolation, two-layer HTTP rate limiting (`IngressRateLimitMiddleware` / `ActorRateLimitMiddleware` + Nginx `limit_req_zone`), SQLite WAL Migration v5 durable service histories + online checksummed backup/restore (`scripts/db_backup.py`, `scripts/db_restore.py`), and `LifecycleReconciler` artifact/workspace recovery.
-> - **Current Test Baseline:** **1,144 passed, 26 skipped** (Docker/live-gated tests) in full non-Docker backend pytest suite, **4 passed** Playwright E2E specs, **0 issues** across Ruff lint/format, MyPy (`133` files), and Bandit.
-> - **Pending External Infrastructure:** Live production Linux host, DNS, public CA TLS certificates, external PostgreSQL-backed Keycloak 26.x cluster, host secret files (`/etc/agentforge/secrets/`), off-host encrypted backups, and external monitoring/alerting are **not yet provisioned** (see [docs/production_deployment_runbook.md](docs/production_deployment_runbook.md)).
+> *"Built with intent. Paused with purpose."*
+>
+> AgentForge is a substantially developed autonomous AI software-engineering orchestration platform, **temporarily paused** due to personal commitments and other priorities. **This project is not abandoned**—the codebase, security hardening, encrypted recovery tooling, and documentation are intentionally preserved in a clean, recoverable checkpoint so development can resume cleanly in the coming months without losing progress.
+
+### Honest Progress & Readiness Snapshot
+
+- **Estimated Engineering Milestone Completion:** **`~85%`** *(approximate, subjective engineering completion estimate across architecture, implementation, security hardening, local operationalization, and CI; this is **not** a probability of project success)*.
+- **Verified Code & CI Checkpoint:** Commit `64901dbb0cfcdfc8be68cdc92bdba618535c05b8` on `main` (preceding pause documentation updates).
+- **Latest GitHub Actions CI:** **`9/9` jobs passed (`completed / success`)** at SHA `64901dbb0cfcdfc8be68cdc92bdba618535c05b8` ([CI Run `53189616095`](https://github.com/swikarb69/AgentForge/actions/runs/53189616095)).
+- **Local Production-Mode Validation:** **`CONDITIONAL PASS`** — hardened local Compose runtime, TLS edge, two-layer Docker proxy, live Stage G execution (`exec-ca4a1ce52158`), and fresh schema-v5 encrypted backup + populated isolated restore all verified; conditional solely on local automation/monitoring polish (unregistered Task Scheduler job, detached offline USB copy, and inactive local Prometheus/Alertmanager).
+- **Internet-Facing Production:** **`NOT READY / NOT VERIFIED`** — public domain/DNS, public CA TLS certificates, managed/HA external PostgreSQL and Keycloak 26.x, off-device encrypted backups, and external alerting remain unprovisioned.
+
+### Major Implemented Capabilities
+
+- **9-Stage Orchestration Pipeline (`backend/app/`):** Repository Intelligence (AST + symbol index), Issue Intelligence, Dependency/Risk Planning, Code Generation (Gemini HTTPX transport + OpenAI + Mock), Sandboxed Execution Verification, Automated Debugging & Repair loop, Security/Static/Architecture Code Review, Human Approval Vault, and Controlled Release.
+- **Governance Web Application (`frontend/`):** React 19 + TypeScript SPA backed by same-origin BFF authentication (`HttpOnly`/`Secure` cookies, zero browser-held tokens).
+- **Keycloak OIDC & Per-Repo ACLs:** Authorization Code + PKCE `S256`, CSRF/Origin validation (including anonymous logout Origin checks), explicit `user_repository_permissions`, and resource ownership enforcement (`resource_ownership`).
+- **Hardened Execution Sandbox:** Dedicated `agentforge-execution-broker` mediated through a two-layer Docker API proxy (`agentforge-docker-proxy` + least-privilege `haproxy.cfg.template` backend) launching unprivileged `agentforge-sandbox:latest` (`UID 10001`, `--network none`, read-only rootfs, `CapDrop=ALL`, pinned `pytest 9.0.2` & `ruff 0.15.1`).
+- **Durability & Encrypted DR:** SQLite WAL Migration v5 (`service_histories`, `workflows`), two-layer HTTP rate limiting (`IngressRateLimitMiddleware` / `ActorRateLimitMiddleware` + Nginx `limit_req_zone`), `LifecycleReconciler`, and `AES-256-GCM+PBKDF2-SHA256` encrypted backup/restore utilities (`scripts/live_docker_backup.py`, `scripts/dr_restore.py`, `scripts/install_backup_task.ps1`).
+
+### Security & Governance Achievements
+
+- **Non-Bypassable Safety Invariants:** `AUTO_MERGE_ALLOWED=false`, `HOST_EXECUTION_FALLBACK_ALLOWED=false`, `API_KEY_AUTH_ENABLED=false` (OIDC BFF primary), `RATE_LIMIT_ENABLED=true`, `RATE_LIMIT_FAIL_CLOSED=true`.
+- **Approval & Audit Integrity:** `ArtifactBinding` SHA-256 digest binding, separation-of-duties (`requester != approver`), tamper-evident SHA-256 hash-chained `approval_audit_events`, and `/32` trusted Nginx ingress boundary.
+
+### Verified Testing & Validation Baseline
+
+- **Backend Test Suite (post-`64901db`, `AGENTFORGE_DISABLE_DOTENV=1`):** **`1,327 passed, 5 skipped`** (`0` failed) across unit, integration, and E2E suites; **`83.86%`** branch/statement coverage (`>= 80%` required). *(The 5 skips are gated live API-key / elevated symlink privilege checks.)*
+- **Static & Security Checks:** **`0` issues** across Ruff lint (`255` files formatted), MyPy strict (`137` files), Bandit (`backend/app`), and GitHub Actions `pip-audit`.
+- **Frontend & Edge Checks:** Prettier, TypeScript (`tsc -b`), ESLint, Vitest (`18` tests), production Vite build, Playwright E2E, `docker compose config`, Keycloak realm render, and `nginx -t` all passing in CI (`9/9`).
+- **Live & DR Acceptance:** Live authenticated Stage G execution (`exec-ca4a1ce52158`, `exit_code = 0`, `1 passed in 0.02s`) and populated isolated Phase 5.4A DR restore (SQLite schema v5 + artifacts + workspaces + Keycloak PostgreSQL `87` tables) verified.
+
+### Remaining Work Before Internet-Facing Production
+
+1. **Local Operations Polish:** Register Windows daily encrypted backup task interactively (`scripts\install_backup_task.ps1`), sync offline USB backup copy (`G:`), enable local Prometheus/Alertmanager alert delivery (`AUD-03`), and reconcile older runbook references (`AUD-06`).
+2. **External Production Provisioning:** Provision Linux host/VPS, public DNS, public ACME/CA TLS certificates, external HA PostgreSQL & Keycloak 26.x (`start`, not `start-dev`), off-host backup replication, and external uptime/alerting.
+3. **Future Scale / Ops Enhancements (Optional):** PostgreSQL backend migration if multi-replica horizontal backend scaling is needed, plus HTTP/CLI wrappers for `LifecycleReconciler`.
+
+---
+
+## Resumption Checklist
+
+When resuming development on AgentForge, complete these checks **before modifying code or restarting infrastructure**:
+
+- [ ] **Read README & Phase Reports:** Review this `README.md` and the milestone reports in `docs/` (starting with `docs/phase_5_4c_github_ci_acceptance_report.md`, `docs/phase_5_4a_backup_recovery_reliability_report.md`, `docs/phase_5_2_sbx52_stage_g_acceptance_report.md`, and `docs/production_readiness_assessment.md`).
+- [ ] **Verify Git & Remote Sync:** Run `git status`, `git fetch origin`, and confirm `main` matches `origin/main` and latest GitHub Actions CI is green.
+- [ ] **Inspect Running Docker State (Read-Only First):** Run `docker ps -a`, `docker system df`, and `docker network ls` to inspect active containers and health without blindly restarting or pruning volumes/rollback images.
+- [ ] **Verify Database Integrity & Schema:** Check live SQLite `PRAGMA integrity_check = ok`, `schema_migrations = 5`, and `identity_schema_migrations = 3` (never write directly to production DB without a backup).
+- [ ] **Verify Encrypted Backups & Restore Procedures:** Confirm `F:\AgentForgeBackups` `.afbak` hashes, run `scripts/dr_restore.py --verify-only` against your key file, check offline `G:` backup freshness, and capture a fresh live backup before major changes.
+- [ ] **Check TLS Certificate Expiry:** Verify local TLS leaf validity (`~365` days issued `2027-01-01`, expires `2028-01-01`) and renew/replace before expiry.
+- [ ] **Verify Keycloak OIDC Configuration:** Confirm realm `agentforge`, client `agentforge-web`/`agentforge-api`, PKCE `S256`, HTTPS issuer, and BFF `HttpOnly`/`Secure` session behavior.
+- [ ] **Verify Broker & Sandbox Security:** Confirm `agentforge-execution-broker`, two-layer `agentforge-docker-proxy` + `agentforge-docker-socket-backend`, and unprivileged `agentforge-sandbox:latest` isolation.
+- [ ] **Verify `AUTO_MERGE_ALLOWED=false`:** Confirm automated PR/merge remains strictly disabled in `.env`, Compose, and runtime settings.
+- [ ] **Verify `HOST_EXECUTION_FALLBACK_ALLOWED=false`:** Confirm host command execution fallback remains strictly disabled.
+- [ ] **Confirm Monitoring & Backup Automation Status:** Check Prometheus/Alertmanager runbooks/configs and verify whether the Windows daily backup scheduled task is registered (`Get-ScheduledTask -TaskName "AgentForge*"`).
+- [ ] **Re-Run Tests Before Changing Runtime Infrastructure:** Run isolated backend pytest (`AGENTFORGE_DISABLE_DOTENV=1 pytest ...`), Ruff, MyPy, Bandit, and `frontend/` checks (`npm test`, `npm run typecheck`, `npm run lint`) before building new images or altering containers.
 
 ---
 
@@ -278,7 +331,7 @@ docker compose -f docker-compose.yml -f docker-compose.frontend.yml up -d
 | **Keycloak OIDC & Identity** | [docs/keycloak-authentication.md](docs/keycloak-authentication.md) |
 | **Security Architecture** | [docs/security.md](docs/security.md) |
 | **Cutover Checklist (28 Steps)** | [docs/production-cutover-checklist.md](docs/production-cutover-checklist.md), [docs/phase_5_17b_0_deployment_sequence.md](docs/phase_5_17b_0_deployment_sequence.md) |
-| **Readiness & Audit Trail** | [docs/production_readiness_assessment.md](docs/production_readiness_assessment.md), [docs/phase_5_14_persistence_audit.md](docs/phase_5_14_persistence_audit.md), [docs/phase_5_15_documentation_audit.md](docs/phase_5_15_documentation_audit.md), [docs/phase_5_16_production_readiness_matrix.md](docs/phase_5_16_production_readiness_matrix.md), [docs/phase_5_17a_offline_rehearsal_report.md](docs/phase_5_17a_offline_rehearsal_report.md), [docs/phase_5_17a_rehearsal_gate_matrix.md](docs/phase_5_17a_rehearsal_gate_matrix.md), [docs/phase_5_17a_1_final_report.md](docs/phase_5_17a_1_final_report.md), [docs/phase_5_17a_1_verification_matrix.md](docs/phase_5_17a_1_verification_matrix.md), [docs/phase_5_17a_2_final_report.md](docs/phase_5_17a_2_final_report.md), [docs/phase_5_17a_2_regression_matrix.md](docs/phase_5_17a_2_regression_matrix.md), [docs/phase_5_17b_0_final_report.md](docs/phase_5_17b_0_final_report.md), [docs/phase_5_17b_0_production_blocker_register.md](docs/phase_5_17b_0_production_blocker_register.md), [docs/phase_5_17b_1_final_report.md](docs/phase_5_17b_1_final_report.md), [docs/phase_5_17b_1_remote_ci_audit.md](docs/phase_5_17b_1_remote_ci_audit.md), [docs/phase_5_17b_1_dependency_security_audit.md](docs/phase_5_17b_1_dependency_security_audit.md), [docs/phase_5_17b_1_supply_chain_assessment.md](docs/phase_5_17b_1_supply_chain_assessment.md), [docs/phase_5_17b_1_ci_remediation_plan.md](docs/phase_5_17b_1_ci_remediation_plan.md), [docs/phase_5_17b_2_master_production_readiness_report.md](docs/phase_5_17b_2_master_production_readiness_report.md), [docs/phase_5_18_provider_comparison.md](docs/phase_5_18_provider_comparison.md), [docs/phase_5_18_infrastructure_architecture.md](docs/phase_5_18_infrastructure_architecture.md), [docs/phase_5_18_network_security_design.md](docs/phase_5_18_network_security_design.md), [docs/phase_5_18_cost_model.md](docs/phase_5_18_cost_model.md), [docs/phase_5_18_provisioning_runbook.md](docs/phase_5_18_provisioning_runbook.md), [docs/phase_5_18_acceptance_matrix.md](docs/phase_5_18_acceptance_matrix.md), [docs/phase_5_19_final_report.md](docs/phase_5_19_final_report.md), [docs/phase_5_19_acceptance_matrix.md](docs/phase_5_19_acceptance_matrix.md), [docs/phase_5_19_1_final_report.md](docs/phase_5_19_1_final_report.md), [docs/phase_5_19_1_acceptance_matrix.md](docs/phase_5_19_1_acceptance_matrix.md), [docs/phase_5_19_2_backup_readiness_report.md](docs/phase_5_19_2_backup_readiness_report.md), [docs/phase_5_19_3_precutover_audit.md](docs/phase_5_19_3_precutover_audit.md), [docs/phase_5_19_3_cutover_addendum.md](docs/phase_5_19_3_cutover_addendum.md) |
+| **Readiness & Audit Trail** | [docs/production_readiness_assessment.md](docs/production_readiness_assessment.md), [docs/phase_5_14_persistence_audit.md](docs/phase_5_14_persistence_audit.md), [docs/phase_5_1_final_production_preparation_report.md](docs/phase_5_1_final_production_preparation_report.md), [docs/phase_5_2_sbx52_stage_g_acceptance_report.md](docs/phase_5_2_sbx52_stage_g_acceptance_report.md), [docs/phase_5_4a_backup_recovery_reliability_report.md](docs/phase_5_4a_backup_recovery_reliability_report.md), [docs/phase_5_4c_github_ci_acceptance_report.md](docs/phase_5_4c_github_ci_acceptance_report.md), [docs/phase_5_19_3_phase3_auth_e2e_report.md](docs/phase_5_19_3_phase3_auth_e2e_report.md), [docs/phase_5_19_3_phase4_1_socket_proxy_security_report.md](docs/phase_5_19_3_phase4_1_socket_proxy_security_report.md), [docs/phase_5_19_3_phase4_broker_sandbox_report.md](docs/phase_5_19_3_phase4_broker_sandbox_report.md), [docs/phase_5_15_documentation_audit.md](docs/phase_5_15_documentation_audit.md), [docs/phase_5_16_production_readiness_matrix.md](docs/phase_5_16_production_readiness_matrix.md), [docs/phase_5_17a_offline_rehearsal_report.md](docs/phase_5_17a_offline_rehearsal_report.md), [docs/phase_5_17a_1_final_report.md](docs/phase_5_17a_1_final_report.md), [docs/phase_5_17a_2_final_report.md](docs/phase_5_17a_2_final_report.md), [docs/phase_5_17b_0_final_report.md](docs/phase_5_17b_0_final_report.md), [docs/phase_5_17b_1_final_report.md](docs/phase_5_17b_1_final_report.md), [docs/phase_5_17b_2_master_production_readiness_report.md](docs/phase_5_17b_2_master_production_readiness_report.md), [docs/phase_5_18_provider_comparison.md](docs/phase_5_18_provider_comparison.md), [docs/phase_5_19_final_report.md](docs/phase_5_19_final_report.md), [docs/phase_5_19_1_final_report.md](docs/phase_5_19_1_final_report.md), [docs/phase_5_19_2_backup_readiness_report.md](docs/phase_5_19_2_backup_readiness_report.md), [docs/phase_5_19_3_cutover_addendum.md](docs/phase_5_19_3_cutover_addendum.md) |
 
 Endpoints:
 - Health Check: `http://localhost:8000/api/v1/health`
@@ -344,7 +397,7 @@ npm run test:e2e
 
 - **Sprints 0–8:** Repository Intelligence, Issue Intelligence, Planning, Code Generation, Sandbox Execution, Automated Debugging & Repair, Security & Code Review, Human Approval & Controlled Release.
 - **Sprint 9–10 (`v0.11.0`):** End-to-end 9-stage orchestration, FastAPI hardening, React Governance SPA (`frontend/`), and E2E acceptance suite.
-- **Post-Sprint 10 Production Hardening (Phases 5.1–5.15):** Keycloak OIDC/BFF authentication (`ca38160`), hardened TLS edge (`docker-compose.prod.yml`) & CI pipeline (`93b3fdf`), SQLite-backed HTTP rate limiting & exact `/32` proxy trust (`a4086ac`), Migration v5 durable service histories & `LifecycleReconciler` (`882575d`), and canonical operations runbooks (`docs/`).
+- **Post-Sprint 10 Production Hardening & Pause Checkpoint (Phases 5.1–5.5):** Keycloak OIDC/BFF authentication (`ca38160`), hardened TLS edge (`docker-compose.prod.yml`) & CI pipeline (`93b3fdf`), SQLite-backed HTTP rate limiting & exact `/32` proxy trust (`a4086ac`), Migration v5 durable service histories & `LifecycleReconciler` (`882575d`), zero-cost local DR automation + Stage G sandbox/live acceptance (`a67e581`), populated isolated DR restore (`70ed521`), `9/9` CI green sync (`64901db`), and **temporary pause & preservation checkpoint (2027-01-02)**.
 
 For historical sprint notes, see [docs/roadmap.md](docs/roadmap.md).
 
